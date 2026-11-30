@@ -71,6 +71,9 @@ const (
 
 	authCheckAuthentication = "authentication"
 	authCheckDeclaration    = "declaration"
+	// authCheckInput is the step that works out the checks which depend on
+	// the request input.
+	authCheckInput = "input"
 )
 
 // Auth authenticates REST API callers with their Kubernetes bearer token and
@@ -235,9 +238,9 @@ func isKubeUnavailable(err error) bool {
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
-// check is one Kubernetes permission a route requires of its caller. The
-// namespace is always the Longhorn namespace, so that a RoleBinding there is
-// sufficient.
+// check is one Kubernetes permission a route requires of its caller. Unless
+// it says otherwise, its namespace is the Longhorn namespace, so that a
+// RoleBinding there is sufficient.
 type check struct {
 	verb     string
 	group    string
@@ -245,6 +248,23 @@ type check struct {
 	// nameVar is the URL variable holding the object name. It is empty for
 	// checks on a whole collection.
 	nameVar string
+
+	// clusterScoped is set for a resource that has no namespace.
+	clusterScoped bool
+	// inNamespace is set when namespace replaces the Longhorn namespace. An
+	// empty namespace then stands for every namespace.
+	inNamespace bool
+	namespace   string
+	// name is the object name of a check that an input callback returns.
+	name string
+
+	// namespaceFrom, nameFrom, and condition describe a check that is
+	// declared for an input callback: where the callback takes the namespace
+	// and the name from, and when it asks for the check at all. They are
+	// documentation and never evaluated.
+	namespaceFrom string
+	nameFrom      string
+	condition     string
 }
 
 // checks is the permission declaration of a route: the caller needs all of
@@ -289,6 +309,55 @@ func (c check) NameFromURL(variable string) check {
 	return c
 }
 
+// ClusterScoped marks the resource of the check as one without a namespace.
+func (c check) ClusterScoped() check {
+	c.clusterScoped = true
+	return c
+}
+
+// InNamespace moves the check to a namespace an input callback has resolved.
+// An empty namespace asks for the permission in every namespace.
+func (c check) InNamespace(namespace string) check {
+	c.inNamespace = true
+	c.namespace = namespace
+	return c
+}
+
+// Named limits the check to the object an input callback has resolved. An
+// empty name asks for the permission on every object.
+func (c check) Named(name string) check {
+	c.name = name
+	return c
+}
+
+// NamespaceFrom documents where the input callback of the route takes the
+// namespace of the check from.
+func (c check) NamespaceFrom(source string) check {
+	c.namespaceFrom = source
+	return c
+}
+
+// NameFrom documents where the input callback of the route takes the object
+// name of the check from.
+func (c check) NameFrom(source string) check {
+	c.nameFrom = source
+	return c
+}
+
+// When documents the condition under which the input callback of the route
+// asks for the check. Without it the callback always does.
+func (c check) When(condition string) check {
+	c.condition = condition
+	return c
+}
+
+// sameKind reports whether both checks ask for the same verb on the same
+// resource, whatever the object.
+func (c check) sameKind(other check) bool {
+	return c.verb == other.verb && c.group == other.group && c.resource == other.resource &&
+		c.clusterScoped == other.clusterScoped
+}
+
 // resolvedCheck is a check with the object of the current request filled in.
 type resolvedCheck struct {
 	check
@@ -304,6 +373,12 @@ func (c resolvedCheck) String() string {
 	if c.name != "" {
 		s += fmt.Sprintf(" %q", c.name)
 	}
+	switch {
+	case c.clusterScoped:
+		return s
+	case c.namespace == "":
+		return s + " in every namespace"
+	}
 	return s + fmt.Sprintf(" in namespace %q", c.namespace)
 }
 
@@ -318,6 +393,22 @@ func (c resolvedCheck) attributes(caller user.Info) authorizer.Attributes {
 		Name:            c.name,
 		ResourceRequest: true,
 	}
+}
+
+// resolve fills in the object of the request.
+func (a *Auth) resolve(req *http.Request, c check) resolvedCheck {
+	resolved := resolvedCheck{check: c, name: c.name}
+	switch {
+	case c.clusterScoped:
+	case c.inNamespace:
+		resolved.namespace = c.namespace
+	default:
+		resolved.namespace = a.namespace
+	}
+	if c.nameVar != "" {
+		resolved.name = mux.Vars(req)[c.nameVar]
+	}
+	return resolved
 }
 
 // guard returns a handler that runs h only when the caller holds every
@@ -389,12 +480,49 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 		return true
 	}
 
-	route := declaration.key()
-	for _, c := range declaration.required {
-		resolved := resolvedCheck{check: c, namespace: a.namespace}
-		if c.nameVar != "" {
-			resolved.name = mux.Vars(req)[c.nameVar]
+	return a.allowed(rw, req, declaration, caller, declaration.required)
+}
+
+// authorizeInput reports whether the handler may run with the request input
+// it was given. resolve returns the checks that depend on that input; each
+// must be of a kind the route declares for its input, so that the declaration
+// stays the complete list of what the route may ask for. When it returns
+// false without an error, the response has been written.
+func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, resolve func() (checks, error)) (bool, error) {
+	if a.mode == AuthModeDisabled {
+		return true, nil
+	}
+	caller, ok := UserFromContext(req.Context())
+	if !ok {
+		// Only in audit mode: authorize has refused the request otherwise.
+		return true, nil
+	}
+
+	required, err := resolve()
+	if err == nil {
+		for _, c := range required {
+			if !slices.ContainsFunc(declaration.fromInput, c.sameKind) {
+				err = fmt.Errorf("BUG: the route %v asks for %v, which it does not declare", declaration.key(), a.resolve(req, c))
+				break
+			}
 		}
+	}
+	if err != nil {
+		a.logDecision(declaration.key(), caller, authCheckInput, authVerdictError, err.Error())
+		if a.mode == AuthModeEnforced {
+			return false, err
+		}
+		return true, nil
+	}
+	return a.allowed(rw, req, declaration, caller, required), nil
+}
+
+// allowed asks for every check and reports whether the handler may run. When
+// it returns false, the response has been written.
+func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, caller user.Info, required checks) bool {
+	route := declaration.key()
+	for _, c := range required {
+		resolved := a.resolve(req, c)
 
 		ctx, cancel := context.WithTimeout(req.Context(), a.accessReviewTimeout)
 		decision, reason, err := a.authz.Authorize(ctx, resolved.attributes(caller))

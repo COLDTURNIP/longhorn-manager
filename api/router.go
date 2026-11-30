@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/cockroachdb/errors"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
@@ -10,7 +11,10 @@ import (
 	"github.com/rancher/go-rancher/client"
 
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/manager"
 	"github.com/longhorn/longhorn-manager/metrics_collector/registry"
+
+	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
 type HandleFuncWithError func(http.ResponseWriter, *http.Request) error
@@ -64,6 +68,10 @@ func NewRouter(s *Server) *mux.Router {
 //     is also how an object that is named in the request body is covered.
 //   - a forwarded route is declared around its forwarder, so that the checks
 //     pass before the target of the forwarding is looked up.
+//   - a check on an object that only the request body or the cluster state
+//     names is returned by a callback (withInput), which gets the decoded
+//     body. The kinds of checks it may return are declared next to it, and
+//     the handler gets the same decoded body instead of reading it again.
 func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	schemas := NewSchema()
 	r := mux.NewRouter().StrictSlash(true)
@@ -111,6 +119,29 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("DELETE", "/v1/volumes/{name}", checks{del("volumes").NameFromURL("name")}, s.VolumeDelete)
 	rt.handle("POST", "/v1/volumes", checks{create("volumes")}, forwardToDefaultEngineImageNode(s.VolumeCreate))
 
+	// Objects of Kubernetes itself that an endpoint reads or writes for its
+	// caller. Which one is known only from the request body or the cluster
+	// state, so these are the kinds of checks the input callbacks return.
+	getSecret := get("secrets").InCoreGroup()
+	createPV := create("persistentvolumes").InCoreGroup().ClusterScoped()
+	updatePV := update("persistentvolumes").InCoreGroup().ClusterScoped()
+	createPVC := create("persistentvolumeclaims").InCoreGroup()
+	updatePVC := update("persistentvolumeclaims").InCoreGroup()
+	// secretReference is the check on a Secret that a request refers to by
+	// namespace and name, and none when it refers to no Secret.
+	secretReference := func(namespace, name string) checks {
+		if namespace == "" && name == "" {
+			return nil
+		}
+		return checks{getSecret.InNamespace(namespace).Named(name)}
+	}
+
+	// volumeOfURL reads the volume of a volume action for an input callback.
+	volumeOfURL := func(req *http.Request) (*longhorn.Volume, error) {
+		volume, err := s.m.Get(mux.Vars(req)["name"])
+		return volume, errors.Wrap(err, "failed to get volume")
+	}
+
 	getVolume := get("volumes").NameFromURL("name")
 	updateVolume := update("volumes").NameFromURL("name")
 	// Attaching and detaching write the attachment ticket, not the volume.
@@ -133,7 +164,24 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("updateReplicaZoneSoftAntiAffinity", checks{updateVolume}, s.VolumeUpdateReplicaZoneSoftAntiAffinity)
 	volumeAction("updateReplicaDiskSoftAntiAffinity", checks{updateVolume}, s.VolumeUpdateReplicaDiskSoftAntiAffinity)
 	volumeAction("activate", checks{updateVolume}, s.VolumeActivate)
-	volumeAction("expand", checks{updateVolume}, s.VolumeExpand)
+	// Expanding a volume in use by Kubernetes resizes its claim, which makes
+	// Kubernetes ask for the expansion of the volume in turn.
+	rt.actionInput("/v1/volumes/{name}", "expand", checks{updateVolume}, withInput(
+		checks{
+			updatePVC.NamespaceFrom("volume status: namespace of the PVC").NameFrom("volume status: name of the PVC").
+				When("a PVC is bound to the volume"),
+		},
+		func(req *http.Request, _ *ExpandInput) (checks, error) {
+			volume, err := volumeOfURL(req)
+			if err != nil {
+				return nil, err
+			}
+			ks := volume.Status.KubernetesStatus
+			if ks.PVCName == "" || ks.LastPVCRefAt != "" {
+				return nil, nil
+			}
+			return checks{updatePVC.InNamespace(ks.Namespace).Named(ks.PVCName)}, nil
+		}, s.VolumeExpand))
 	volumeAction("cancelExpansion", checks{updateVolume}, s.VolumeCancelExpansion)
 	volumeAction("offlineReplicaRebuilding", checks{updateVolume}, s.VolumeOfflineRebuilding)
 
@@ -163,14 +211,61 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("snapshotCRGet", checks{get("snapshots")}, s.SnapshotCRGet)
 	volumeAction("snapshotCRDelete", checks{updateVolume, del("snapshots")}, s.SnapshotCRDelete)
 
-	volumeAction("pvCreate", checks{updateVolume}, s.PVCreate)
-	volumeAction("pvcCreate", checks{updateVolume}, s.PVCCreate)
+	rt.actionInput("/v1/volumes/{name}", "pvCreate", checks{updateVolume}, withInput(
+		checks{
+			createPV,
+			getSecret.NamespaceFrom("body: secretNamespace, or longhorn-system").NameFrom("body: secretName, or longhorn-crypto").
+				When("the volume is encrypted"),
+		},
+		func(req *http.Request, input *PVCreateInput) (checks, error) {
+			volume, err := volumeOfURL(req)
+			if err != nil {
+				return nil, err
+			}
+			required := checks{createPV}
+			if volume.Spec.Encrypted {
+				// The PV refers to this Secret, and the kubelet reads it
+				// for whoever mounts the volume.
+				namespace, name := manager.PVEncryptionSecret(input.SecretNamespace, input.SecretName)
+				required = append(required, getSecret.InNamespace(namespace).Named(name))
+			}
+			return required, nil
+		}, s.PVCreate))
+	rt.actionInput("/v1/volumes/{name}", "pvcCreate", checks{updateVolume}, withInput(
+		checks{
+			createPVC.NamespaceFrom("body: namespace"),
+			// The claim reference of the PV is removed to bind the new PVC.
+			// The handler waits for a PV that the volume status does not
+			// name yet: until then the caller needs the permission on
+			// every PV, because the PV is not known.
+			updatePV.NameFrom("volume status: name of the PV, or every PV while the status names none"),
+		},
+		func(req *http.Request, input *PVCCreateInput) (checks, error) {
+			volume, err := volumeOfURL(req)
+			if err != nil {
+				return nil, err
+			}
+			return checks{
+				createPVC.InNamespace(input.Namespace),
+				updatePV.Named(volume.Status.KubernetesStatus.PVName),
+			}, nil
+		}, s.PVCCreate))
 
 	volumeAction("recurringJobAdd", checks{updateVolume}, s.VolumeRecurringAdd)
 	volumeAction("recurringJobList", checks{getVolume}, s.VolumeRecurringList)
 	volumeAction("recurringJobDelete", checks{updateVolume}, s.VolumeRecurringDelete)
 
-	rt.handle("POST", "/v1/backuptargets", checks{create("backuptargets")}, s.BackupTargetCreate)
+	// The credential Secret of a backup target is in the Longhorn namespace.
+	// Longhorn uses it against the URL the caller chooses.
+	credentialSecret := getSecret.NameFrom("body: credentialSecret").When("the body names a credential Secret")
+	credentialSecretOf := func(_ *http.Request, input *BackupTarget) (checks, error) {
+		if input.CredentialSecret == "" {
+			return nil, nil
+		}
+		return checks{getSecret.Named(input.CredentialSecret)}, nil
+	}
+	rt.handleInput("POST", "/v1/backuptargets", checks{create("backuptargets")},
+		withInput(checks{credentialSecret}, credentialSecretOf, s.BackupTargetCreate))
 	rt.handle("GET", "/v1/backuptargets/{backupTargetName}", checks{get("backuptargets").NameFromURL("backupTargetName")}, s.BackupTargetGet)
 	rt.handle("GET", "/v1/backuptargets", checks{list("backuptargets")}, s.BackupTargetList)
 	rt.handle("PUT", "/v1/backuptargets", checks{update("backuptargets"), list("backuptargets")}, s.BackupTargetSyncAll)
@@ -178,8 +273,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.action("/v1/backuptargets/{backupTargetName}", "backupTargetSync", checks{update("backuptargets").NameFromURL("backupTargetName")},
 		forwardToBackupTargetOwner(s.BackupTargetSync))
 	// The backup target that is updated is the one named in the body.
-	rt.action("/v1/backuptargets/{backupTargetName}", "backupTargetUpdate", checks{update("backuptargets")},
-		forwardToBackupTargetOwner(s.BackupTargetUpdate))
+	rt.actionInput("/v1/backuptargets/{backupTargetName}", "backupTargetUpdate", checks{update("backuptargets")},
+		withInput(checks{credentialSecret}, credentialSecretOf, s.BackupTargetUpdate).forwardedBy(forwardToBackupTargetOwner))
 
 	rt.handle("GET", "/v1/backupvolumes", checks{list("backupvolumes")}, forwardToDefaultEngineImageNode(s.BackupVolumeList))
 	rt.handle("PUT", "/v1/backupvolumes", checks{update("backupvolumes"), list("backupvolumes")}, forwardToDefaultEngineImageNode(s.BackupVolumeSyncAll))
@@ -219,7 +314,19 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/backingimages/{name}", checks{get("backingimages").NameFromURL("name")}, s.BackingImageGet)
 	rt.handle("GET", "/v1/backingimages/{name}/download", checks{get("backingimages").NameFromURL("name")},
 		s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageDownload, DownloadParametersFromBackingImage(s.m), s.BackingImageProxyFallback))
-	rt.handle("POST", "/v1/backingimages", checks{create("backingimages")}, s.BackingImageCreate)
+	rt.handleInput("POST", "/v1/backingimages", checks{create("backingimages")}, withInput(
+		checks{
+			getSecret.NamespaceFrom("body: secretNamespace").NameFrom("body: secret").
+				When("the body names a Secret or a Secret namespace"),
+			getSecret.NamespaceFrom("body: parameters[secret-namespace]").NameFrom("body: parameters[secret]").
+				When("the parameters name a Secret or a Secret namespace"),
+		},
+		func(_ *http.Request, input *BackingImage) (checks, error) {
+			return append(
+				secretReference(input.SecretNamespace, input.Secret),
+				secretReference(input.Parameters[longhorn.DataSourceTypeCloneParameterSecretNamespace], input.Parameters[longhorn.DataSourceTypeCloneParameterSecret])...,
+			), nil
+		}, s.BackingImageCreate))
 	rt.handle("DELETE", "/v1/backingimages/{name}", checks{del("backingimages").NameFromURL("name")}, s.BackingImageDelete)
 	updateBackingImage := update("backingimages").NameFromURL("name")
 	rt.action("/v1/backingimages/{name}", "backingImageCleanup", checks{updateBackingImage}, s.BackingImageCleanup)
@@ -232,7 +339,14 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/backupbackingimages/{name}", checks{get("backupbackingimages").NameFromURL("name")}, s.BackupBackingImageGet)
 	rt.handle("DELETE", "/v1/backupbackingimages/{name}", checks{del("backupbackingimages").NameFromURL("name")}, s.BackupBackingImageDelete)
 	// Restoring does not change the backup: it creates a backing image.
-	rt.action("/v1/backupbackingimages/{name}", "backupBackingImageRestore", checks{get("backupbackingimages").NameFromURL("name"), create("backingimages")}, s.BackupBackingImageRestore)
+	rt.actionInput("/v1/backupbackingimages/{name}", "backupBackingImageRestore", checks{get("backupbackingimages").NameFromURL("name"), create("backingimages")}, withInput(
+		checks{
+			getSecret.NamespaceFrom("body: secretNamespace").NameFrom("body: secret").
+				When("the body names a Secret or a Secret namespace"),
+		},
+		func(_ *http.Request, input *BackingImageRestoreInput) (checks, error) {
+			return secretReference(input.SecretNamespace, input.Secret), nil
+		}, s.BackupBackingImageRestore))
 
 	rt.handle("GET", "/v1/recurringjobs", checks{list("recurringjobs")}, s.RecurringJobList)
 	rt.handle("GET", "/v1/recurringjobs/{name}", checks{get("recurringjobs").NameFromURL("name")}, s.RecurringJobGet)

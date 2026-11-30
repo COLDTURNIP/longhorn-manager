@@ -654,14 +654,7 @@ func (s *Server) VolumeActivate(rw http.ResponseWriter, req *http.Request) error
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) VolumeExpand(rw http.ResponseWriter, req *http.Request) error {
-	var input ExpandInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
-
+func (s *Server) VolumeExpand(rw http.ResponseWriter, req *http.Request, input *ExpandInput) error {
 	size, err := util.ConvertSize(input.Size)
 	if err != nil {
 		return fmt.Errorf("failed to parse size %v", err)
@@ -749,14 +742,8 @@ func (s *Server) VolumeFilesystemTrim(rw http.ResponseWriter, req *http.Request)
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input PVCreateInput
+func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request, input *PVCreateInput) error {
 	id := mux.Vars(req)["name"]
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read pvCreateInput")
-	}
 
 	vol, err := s.m.Get(id)
 	if err != nil {
@@ -776,14 +763,8 @@ func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request) error {
 	return s.responseWithVolume(rw, req, id, nil)
 }
 
-func (s *Server) PVCCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input PVCCreateInput
+func (s *Server) PVCCreate(rw http.ResponseWriter, req *http.Request, input *PVCCreateInput) error {
 	id := mux.Vars(req)["name"]
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read pvcCreateInput")
-	}
 
 	vol, err := s.m.Get(id)
 	if err != nil {

@@ -149,9 +149,12 @@ type authTestEnv struct {
 	server   *Server
 	router   http.Handler
 	lhClient *lhfake.Clientset
-	authn    *fakeAuthenticator
-	authz    *fakeAuthorizer
-	logs     *test.Hook
+	// kubeClient and informers let a test add objects to the fake cluster.
+	kubeClient *fake.Clientset
+	informers  *util.InformerFactories
+	authn      *fakeAuthenticator
+	authz      *fakeAuthorizer
+	logs       *test.Hook
 }
 
 // newAuthTestEnv builds the real router with the fake authenticator and
@@ -195,6 +198,8 @@ func (e *authTestEnv) build(t *testing.T, newAuth func(logger logrus.FieldLogger
 
 	m := manager.NewVolumeManager(authTestNode, ds, util.NewAtomicCounter(), controller.NewSnapshotConcurrentLimiter())
 	e.lhClient = lhClient
+	e.kubeClient = kubeClient
+	e.informers = informerFactories
 	e.logs = logs
 	e.server = NewServer(m, wsc, newAuth(logger))
 	if e.locator != nil {

@@ -31,6 +31,10 @@ type routeDeclaration struct {
 	path     string
 	action   string
 	required checks
+	// fromInput lists the kinds of checks the input callback of the route
+	// may ask for on top of the required ones. Their objects are known only
+	// once the request input is decoded.
+	fromInput checks
 }
 
 func (d *routeDeclaration) key() string {
@@ -135,6 +139,23 @@ func (g *routeRegistrar) handleHTTP(method, path string, required checks, h http
 			h.ServeHTTP(rw, req)
 		}
 	}))
+}
+
+// handleInput is handle for a route whose permissions depend on its request
+// input.
+func (g *routeRegistrar) handleInput(method, path string, required checks, in inputRoute) {
+	declaration := g.registry.declare(method, path, "", required)
+	declaration.fromInput = in.declares()
+	g.router.Methods(method).Path(path).Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
+}
+
+// actionInput is action for an action whose permissions depend on its
+// request input.
+func (g *routeRegistrar) actionInput(path, action string, required checks, in inputRoute) {
+	declaration := g.registry.declare(http.MethodPost, path, action, required)
+	declaration.fromInput = in.declares()
+	g.router.Methods(http.MethodPost).Path(path).Queries(routeActionQuery, action).
+		Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
 }
 
 // action registers one action of a POST on a resource.
