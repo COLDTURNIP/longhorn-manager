@@ -188,6 +188,8 @@ func (e *authTestEnv) build(t *testing.T, newAuth func(logger logrus.FieldLogger
 	require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node))
 
 	logger, logs := test.NewNullLogger()
+	// Allowed requests are logged at Debug.
+	logger.SetLevel(logrus.DebugLevel)
 	wsc, err := controller.NewWebsocketController(logger, ds)
 	require.NoError(t, err)
 

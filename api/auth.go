@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"encoding/json/v2"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -51,9 +51,10 @@ func ParseAuthMode(value string) (AuthMode, error) {
 		value, AuthModeDisabled, AuthModeAudit, AuthModeEnforced)
 }
 
-// openRoutes are served without authentication in every mode, keyed by
-// "<method> <path template>": the API root and version documents that
-// Longhorn components probe for readiness, and the metrics endpoint.
+// openRoutes are served without authentication and without a permission
+// declaration in every mode, keyed like the declared routes: the API root and
+// version documents that Longhorn components probe for readiness, and the
+// metrics endpoint.
 var openRoutes = []string{
 	"GET /",
 	"GET /metrics",
@@ -70,6 +71,7 @@ const (
 	authVerdictError = "error"
 
 	authCheckAuthentication = "authentication"
+	authCheckDeclaration    = "declaration"
 )
 
 // Auth authenticates REST API callers with their Kubernetes bearer token and
@@ -296,8 +298,28 @@ func get(resource string) check {
 	return check{verb: "get", group: lhgroup.GroupName, resource: resource}
 }
 
+func watch(resource string) check {
+	return check{verb: "watch", group: lhgroup.GroupName, resource: resource}
+}
+
+// create never names its object: RBAC cannot limit creation by name.
+func create(resource string) check {
+	return check{verb: "create", group: lhgroup.GroupName, resource: resource}
+}
+
 func update(resource string) check {
 	return check{verb: "update", group: lhgroup.GroupName, resource: resource}
+}
+
+func del(resource string) check {
+	return check{verb: "delete", group: lhgroup.GroupName, resource: resource}
+}
+
+// InCoreGroup moves the check from the Longhorn API group to the core group
+// of Kubernetes.
+func (c check) InCoreGroup() check {
+	c.group = ""
+	return c
 }
 
 // NameFromURL limits the check to the object named by a URL variable.
@@ -314,7 +336,10 @@ type resolvedCheck struct {
 }
 
 func (c resolvedCheck) String() string {
-	s := c.verb + " " + c.resource + "." + c.group
+	s := c.verb + " " + c.resource
+	if c.group != "" {
+		s += "." + c.group
+	}
 	if c.name != "" {
 		s += fmt.Sprintf(" %q", c.name)
 	}
@@ -334,21 +359,60 @@ func (c resolvedCheck) attributes(caller user.Info) authorizer.Attributes {
 	}
 }
 
-// authz declares the permissions a route requires and returns a handler that
-// runs h only when the caller holds all of them.
-func (s *Server) authz(required checks, h HandleFuncWithError) HandleFuncWithError {
+// guard returns a handler that runs h only when the caller holds every
+// permission the route declares.
+func (a *Auth) guard(declaration *routeDeclaration, h HandleFuncWithError) HandleFuncWithError {
 	return func(rw http.ResponseWriter, req *http.Request) error {
-		if !s.auth.authorize(rw, req, required) {
+		if !a.authorize(rw, req, declaration) {
 			return nil
 		}
 		return h(rw, req)
 	}
 }
 
+// requireDeclaration refuses every request whose route neither declares its
+// permissions nor is an open route, so that a route registered without a
+// declaration is not served by omission.
+func (a *Auth) requireDeclaration(registry *routeRegistry) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if a.mode == AuthModeDisabled {
+			return next
+		}
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			declaration, route := registry.find(req)
+			if declaration != nil || slices.Contains(openRoutes, route) {
+				next.ServeHTTP(rw, req)
+				return
+			}
+
+			caller, _ := UserFromContext(req.Context())
+			a.logDecision(route, caller, authCheckDeclaration, authVerdictDeny, "the route declares no permission")
+			if a.mode == AuthModeEnforced {
+				writeAuthError(rw, http.StatusForbidden, undeclaredRouteMessage)
+				return
+			}
+			next.ServeHTTP(rw, req)
+		})
+	}
+}
+
+const undeclaredRouteMessage = "the route declares no permission and is not served"
+
 // authorize reports whether the handler may run. When it returns false, the
 // response has been written.
-func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, required checks) bool {
+func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration) bool {
 	if a.mode == AuthModeDisabled {
+		return true
+	}
+
+	if declaration == nil {
+		// requireDeclaration has logged the decision, and refused the request
+		// in enforced mode. Refusing here as well keeps the handler closed
+		// should the router be built without it.
+		if a.mode == AuthModeEnforced {
+			writeAuthError(rw, http.StatusForbidden, undeclaredRouteMessage)
+			return false
+		}
 		return true
 	}
 
@@ -364,8 +428,8 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, required che
 		return true
 	}
 
-	route := routeOf(req)
-	for _, c := range required {
+	route := declaration.key()
+	for _, c := range declaration.required {
 		resolved := resolvedCheck{check: c, namespace: a.namespace}
 		if c.nameVar != "" {
 			resolved.name = mux.Vars(req)[c.nameVar]
@@ -410,19 +474,24 @@ func (a *Auth) logDecision(route string, caller user.Info, check, verdict, reaso
 	if reason != "" {
 		fields["reason"] = reason
 	}
-	a.logger.WithFields(fields).Info("API access decision")
+	// Allows are logged at Debug: every request of a polling client is one.
+	entry := a.logger.WithFields(fields)
+	if verdict == authVerdictAllow {
+		entry.Debug("API access decision")
+		return
+	}
+	entry.Info("API access decision")
 }
 
-// routeOf identifies the matched route as "<method> <path template>". This is
-// the only place where authentication depends on the router library.
+// routeOf identifies the matched route by the key its declaration is
+// registered under. This and muxRouteKey are the only places where
+// authentication depends on the router library.
 func routeOf(req *http.Request) string {
-	path := req.URL.Path
-	if route := mux.CurrentRoute(req); route != nil {
-		if template, err := route.GetPathTemplate(); err == nil {
-			path = template
-		}
+	route := mux.CurrentRoute(req)
+	if route == nil {
+		return routeKey(req.Method, req.URL.Path, "")
 	}
-	return req.Method + " " + path
+	return muxRouteKey(route)
 }
 
 type authErrorBody struct {
@@ -442,7 +511,7 @@ func writeAuthError(rw http.ResponseWriter, status int, message string) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.WriteHeader(status)
 	body := authErrorBody{Type: "error", Status: status, Code: http.StatusText(status), Message: message}
-	if err := json.MarshalWrite(rw, body); err != nil {
+	if err := json.NewEncoder(rw).Encode(body); err != nil {
 		logrus.WithError(err).Warn("Failed to write the API auth error response")
 	}
 }

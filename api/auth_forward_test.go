@@ -286,7 +286,7 @@ func TestForwardToDataPlaneNeverCarriesCallerToken(t *testing.T) {
 				parameters := func(*http.Request) (map[string]string, error) {
 					return map[string]string{ParameterKeyAddress: dataPlaneAddress, ParameterKeyFilePath: "image-1-file"}, nil
 				}
-				return s.authz(checks{get("backingimages").NameFromURL("name")},
+				return s.auth.guard(&routeDeclaration{required: checks{get("backingimages").NameFromURL("name")}},
 					s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageDownload, parameters, s.BackingImageProxyFallback))
 			},
 			expectPath: "/v1/files/image-1-file/download",
@@ -299,7 +299,7 @@ func TestForwardToDataPlaneNeverCarriesCallerToken(t *testing.T) {
 				parameters := func(*http.Request) (map[string]string, error) {
 					return map[string]string{ParameterKeyAddress: dataPlaneAddress}, nil
 				}
-				return s.authz(checks{update("backingimages").NameFromURL("name")},
+				return s.auth.guard(&routeDeclaration{required: checks{update("backingimages").NameFromURL("name")}},
 					s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageUpload, parameters, s.BackingImageGet))
 			},
 			expectPath: "/v1/file",
