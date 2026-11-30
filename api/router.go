@@ -58,6 +58,9 @@ func NewRouter(s *Server) *mux.Router {
 	// Apply manager-url middleware to all API routes (including previously registered routes)
 	r.Use(ManagerURLMiddleware(s))
 
+	// Authenticate the caller on every route that is not an open route.
+	r.Use(s.auth.Middleware)
+
 	r.Methods("GET").Path("/v1").Handler(versionHandler)
 	r.Methods("GET").Path("/v1/apiversions").Handler(versionsHandler)
 	r.Methods("GET").Path("/v1/apiversions/v1").Handler(versionHandler)
@@ -157,9 +160,9 @@ func NewRouter(s *Server) *mux.Router {
 		r.Methods("POST").Path("/v1/backupvolumes/{backupVolumeName}").Queries("action", name).Handler(f(schemas, action))
 	}
 
-	r.Methods("GET").Path("/v1/nodes").Handler(f(schemas, s.NodeList))
-	r.Methods("GET").Path("/v1/nodes/{name}").Handler(f(schemas, s.NodeGet))
-	r.Methods("PUT").Path("/v1/nodes/{name}").Handler(f(schemas, s.NodeUpdate))
+	r.Methods("GET").Path("/v1/nodes").Handler(f(schemas, s.authz(checks{list("nodes")}, s.NodeList)))
+	r.Methods("GET").Path("/v1/nodes/{name}").Handler(f(schemas, s.authz(checks{get("nodes").NameFromURL("name")}, s.NodeGet)))
+	r.Methods("PUT").Path("/v1/nodes/{name}").Handler(f(schemas, s.authz(checks{update("nodes").NameFromURL("name")}, s.NodeUpdate)))
 	r.Methods("DELETE").Path("/v1/nodes/{name}").Handler(f(schemas, s.NodeDelete))
 	nodeActions := map[string]func(http.ResponseWriter, *http.Request) error{
 		"diskUpdate": s.DiskUpdate,
