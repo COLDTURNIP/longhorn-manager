@@ -142,6 +142,11 @@ func (f *fakeAuthorizer) questions() []authorizer.AttributesRecord {
 }
 
 type authTestEnv struct {
+	// locator, when set before build, replaces the node locator of the
+	// forwarder.
+	locator NodeLocator
+
+	server   *Server
 	router   http.Handler
 	lhClient *lhfake.Clientset
 	authn    *fakeAuthenticator
@@ -189,7 +194,11 @@ func (e *authTestEnv) build(t *testing.T, newAuth func(logger logrus.FieldLogger
 	m := manager.NewVolumeManager(authTestNode, ds, util.NewAtomicCounter(), controller.NewSnapshotConcurrentLimiter())
 	e.lhClient = lhClient
 	e.logs = logs
-	e.router = NewRouter(NewServer(m, wsc, newAuth(logger)))
+	e.server = NewServer(m, wsc, newAuth(logger))
+	if e.locator != nil {
+		e.server.fwd = NewFwd(e.locator)
+	}
+	e.router = NewRouter(e.server)
 }
 
 func (e *authTestEnv) do(method, path, token, body string) *httptest.ResponseRecorder {

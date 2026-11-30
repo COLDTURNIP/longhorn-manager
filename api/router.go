@@ -186,12 +186,14 @@ func NewRouter(s *Server) *mux.Router {
 
 	r.Methods("GET").Path("/v1/backingimages").Handler(f(schemas, s.BackingImageList))
 	r.Methods("GET").Path("/v1/backingimages/{name}").Handler(f(schemas, s.BackingImageGet))
-	r.Methods("GET").Path("/v1/backingimages/{name}/download").Handler(f(schemas, s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageDownload, DownloadParametersFromBackingImage(s.m), s.BackingImageProxyFallback)))
+	r.Methods("GET").Path("/v1/backingimages/{name}/download").Handler(f(schemas, s.authz(checks{get("backingimages").NameFromURL("name")},
+		s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageDownload, DownloadParametersFromBackingImage(s.m), s.BackingImageProxyFallback))))
 	r.Methods("POST").Path("/v1/backingimages").Handler(f(schemas, s.BackingImageCreate))
 	r.Methods("DELETE").Path("/v1/backingimages/{name}").Handler(f(schemas, s.BackingImageDelete))
 	backingImageActions := map[string]func(http.ResponseWriter, *http.Request) error{
-		"backingImageCleanup":      s.BackingImageCleanup,
-		BackingImageUpload:         s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageUpload, UploadParametersForBackingImage(s.m), s.BackingImageGet),
+		"backingImageCleanup": s.BackingImageCleanup,
+		BackingImageUpload: s.authz(checks{update("backingimages").NameFromURL("name")},
+			s.fwd.Handler(s.fwd.HandleProxyRequestForBackingImageUpload, UploadParametersForBackingImage(s.m), s.BackingImageGet)),
 		"backupBackingImageCreate": s.BackupBackingImageCreate,
 		"updateMinNumberOfCopies":  s.UpdateMinNumberOfCopies,
 	}
@@ -233,7 +235,8 @@ func NewRouter(s *Server) *mux.Router {
 	r.Methods("POST").Path("/v1/supportbundles").Handler(f(schemas, s.SupportBundleCreate))
 	r.Methods("GET").Path("/v1/supportbundles").Handler(f(schemas, s.SupportBundleList))
 	r.Methods("GET").Path("/v1/supportbundles/{name}/{bundleName}").Handler(f(schemas,
-		s.fwd.Handler(s.fwd.HandleProxyRequestByNodeID, s.fwd.GetHTTPAddressByNodeID(OwnerIDFromNode(s.m)), s.SupportBundleGet)))
+		s.authz(checks{get("supportbundles").NameFromURL("bundleName")},
+			s.fwd.Handler(s.fwd.HandleProxyRequestByNodeID, s.fwd.GetHTTPAddressByNodeID(OwnerIDFromNode(s.m)), s.SupportBundleGet))))
 	r.Methods("GET").Path("/v1/supportbundles/{name}/{bundleName}/download").Handler(f(schemas,
 		s.fwd.Handler(s.fwd.HandleProxyRequestByNodeID, s.fwd.GetHTTPAddressByNodeID(OwnerIDFromNode(s.m)), s.SupportBundleDownload)))
 	r.Methods("DELETE").Path("/v1/supportbundles/{name}/{bundleName}").Handler(f(schemas,
