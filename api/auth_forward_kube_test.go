@@ -16,7 +16,7 @@ import (
 // These tests forward through the authenticator of the Kubernetes API server
 // library itself, which is what removes the token from the request.
 func TestKubeAuthForwardToManagerCarriesCallerToken(t *testing.T) {
-	websocketToken := "base64url.bearer.authorization.k8s.io." + base64.RawURLEncoding.EncodeToString([]byte(kubeTokenDedicated))
+	websocketProtocols := "base64url.bearer.authorization.k8s.io." + base64.RawURLEncoding.EncodeToString([]byte(kubeTokenDefault)) + ", v4.channel.k8s.io"
 
 	testCases := []struct {
 		name          string
@@ -29,13 +29,19 @@ func TestKubeAuthForwardToManagerCarriesCallerToken(t *testing.T) {
 			expectForward: http.Header{"Authorization": {"Bearer " + kubeTokenDedicated}},
 		},
 		{
-			name: "token in a websocket subprotocol",
+			// The websocket subprotocols are no credential: they are forwarded
+			// as they came, next to the token.
+			name: "token in the Authorization header of a websocket upgrade",
 			header: http.Header{
+				"Authorization":          {"Bearer " + kubeTokenDedicated},
 				"Connection":             {"Upgrade"},
 				"Upgrade":                {"websocket"},
-				"Sec-Websocket-Protocol": {websocketToken + ", v4.channel.k8s.io"},
+				"Sec-Websocket-Protocol": {websocketProtocols},
 			},
-			expectForward: http.Header{"Sec-Websocket-Protocol": {websocketToken + ", v4.channel.k8s.io"}},
+			expectForward: http.Header{
+				"Authorization":          {"Bearer " + kubeTokenDedicated},
+				"Sec-Websocket-Protocol": {websocketProtocols},
+			},
 		},
 	}
 	for _, tc := range testCases {

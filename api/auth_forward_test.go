@@ -357,33 +357,15 @@ func TestForwardToDataPlaneDropsUnverifiedCredential(t *testing.T) {
 	assert.NotContains(t, received[0].header, "Authorization")
 }
 
-// The authenticator also accepts a token in a websocket subprotocol. A
-// data-plane pod must not see that one either.
-func TestForwardToDataPlaneDropsWebsocketProtocolToken(t *testing.T) {
-	testCases := []struct {
-		name            string
-		protocols       []string
-		expectProtocols []string
-	}{
-		{
-			name:            "token next to another protocol",
-			protocols:       []string{"base64url.bearer.authorization.k8s.io.c2VjcmV0, v4.channel.k8s.io"},
-			expectProtocols: []string{"v4.channel.k8s.io"},
-		},
-		{
-			name:            "token in a header of its own",
-			protocols:       []string{"v4.channel.k8s.io", "base64url.bearer.authorization.k8s.io.c2VjcmV0"},
-			expectProtocols: []string{"v4.channel.k8s.io"},
-		},
-		{
-			name:      "token only",
-			protocols: []string{"base64url.bearer.authorization.k8s.io.c2VjcmV0"},
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+// Websocket subprotocols are no credential, whatever they look like: only the
+// Authorization header is removed.
+func TestForwardToDataPlaneKeepsWebsocketProtocols(t *testing.T) {
+	protocols := []string{"base64url.bearer.authorization.k8s.io.c2VjcmV0, v4.channel.k8s.io", "v5.channel.k8s.io"}
+
+	for _, mode := range []AuthMode{AuthModeDisabled, AuthModeAudit, AuthModeEnforced} {
+		t.Run(string(mode), func(t *testing.T) {
 			dataPlane := newRecordingUpstream(t)
-			env, _, _ := newForwardTestEnv(t, AuthModeDisabled, nil)
+			env, _, _ := newForwardTestEnv(t, mode, nil)
 
 			parameters := func(*http.Request) (map[string]string, error) {
 				return map[string]string{ParameterKeyAddress: dataPlane.address()}, nil
@@ -394,8 +376,9 @@ func TestForwardToDataPlaneDropsWebsocketProtocolToken(t *testing.T) {
 				env.server.fwd.Handler(env.server.fwd.HandleProxyRequestForBackingImageUpload, parameters, env.server.BackingImageGet)))
 
 			req := httptest.NewRequest("POST", "/v1/backingimages/image-1?action=upload", strings.NewReader("file content"))
-			for _, protocols := range tc.protocols {
-				req.Header.Add("Sec-WebSocket-Protocol", protocols)
+			req.Header.Set("Authorization", "Bearer "+tokenDedicatedAudience)
+			for _, protocol := range protocols {
+				req.Header.Add("Sec-WebSocket-Protocol", protocol)
 			}
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
@@ -403,7 +386,8 @@ func TestForwardToDataPlaneDropsWebsocketProtocolToken(t *testing.T) {
 			assert.Equal(t, http.StatusNoContent, rec.Code)
 			received := dataPlane.received()
 			require.Len(t, received, 1)
-			assert.Equal(t, tc.expectProtocols, received[0].header.Values("Sec-WebSocket-Protocol"))
+			assert.NotContains(t, received[0].header, "Authorization")
+			assert.Equal(t, protocols, received[0].header.Values("Sec-WebSocket-Protocol"))
 		})
 	}
 }

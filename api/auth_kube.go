@@ -1,17 +1,31 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apiserver/pkg/apis/apiserver"
-	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
-	"k8s.io/apiserver/pkg/authorization/authorizerfactory"
+	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/apiserver/pkg/authentication/request/bearertoken"
+	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+
+	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
+	tokencache "k8s.io/apiserver/pkg/authentication/token/cache"
+	authenticationv1client "k8s.io/client-go/kubernetes/typed/authentication/v1"
+	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 )
 
 const (
@@ -25,11 +39,25 @@ const (
 	authReviewCacheTTL = 10 * time.Second
 )
 
+// authReviewBackoff spaces the attempts of a review call that fails with a
+// transient error.
+var authReviewBackoff = wait.Backoff{
+	Duration: 500 * time.Millisecond,
+	Factor:   1.5,
+	Jitter:   0.2,
+	Steps:    5,
+}
+
 // NewKubeAuth returns an Auth that delegates authentication (TokenReview) and
 // authorization (SubjectAccessReview) to the Kubernetes API server, which
 // requires the system:auth-delegator ClusterRole. Verdicts are cached, so a
 // revoked token or permission stays valid for the cache lifetime.
 func NewKubeAuth(mode AuthMode, namespace string, config *rest.Config, logger logrus.FieldLogger) (*Auth, error) {
+	return newKubeAuth(mode, namespace, config, logger, authReviewTimeout)
+}
+
+// newKubeAuth gives every review reviewTimeout, retries included.
+func newKubeAuth(mode AuthMode, namespace string, config *rest.Config, logger logrus.FieldLogger, reviewTimeout time.Duration) (*Auth, error) {
 	if mode == AuthModeDisabled {
 		return NewAuth(mode, namespace, nil, nil, logger), nil
 	}
@@ -37,42 +65,205 @@ func NewKubeAuth(mode AuthMode, namespace string, config *rest.Config, logger lo
 	config = rest.CopyConfig(config)
 	config.QPS = authKubeAPIQPS
 	config.Burst = authKubeAPIBurst
-	config.Timeout = authReviewTimeout
+	config.Timeout = reviewTimeout
 
 	kubeClient, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create the client for API auth reviews")
 	}
 
-	backoff := wait.Backoff{
-		Duration: 500 * time.Millisecond,
-		Factor:   1.5,
-		Jitter:   0.2,
-		Steps:    5,
+	tokens := &tokenReviewer{
+		client:  kubeClient.AuthenticationV1().TokenReviews(),
+		timeout: reviewTimeout,
+	}
+	// The cache keys are hashes of the tokens, and concurrent reviews of one
+	// token are merged into one call. A review that fails is not cached. The
+	// request authenticator reads the token from the Authorization header
+	// only.
+	authn := bearertoken.New(tokencache.New(tokens, false, authReviewCacheTTL, authReviewCacheTTL))
+
+	authz := &accessReviewer{
+		client:   kubeClient.AuthorizationV1().SubjectAccessReviews(),
+		verdicts: utilcache.NewExpiring(),
 	}
 
-	// No implicit audiences: an answer that ignores the requested audience
-	// must not be taken as valid for it.
-	authn, _, err := authenticatorfactory.DelegatingAuthenticatorConfig{
-		Anonymous:                &apiserver.AnonymousAuthConfig{Enabled: false},
-		TokenAccessReviewClient:  kubeClient.AuthenticationV1(),
-		TokenAccessReviewTimeout: authReviewTimeout,
-		WebhookRetryBackoff:      &backoff,
-		CacheTTL:                 authReviewCacheTTL,
-	}.New()
+	auth := NewAuth(mode, namespace, authn, authz, logger)
+	auth.accessReviewTimeout = reviewTimeout
+	return auth, nil
+}
+
+// tokenReviewer asks the Kubernetes API server who the bearer of a token is.
+type tokenReviewer struct {
+	client  authenticationv1client.TokenReviewInterface
+	timeout time.Duration
+}
+
+// AuthenticateToken reports a token the API server rejects as not
+// authenticated, with the reason of the API server as the error, and a review
+// that could not be made as the error of the call.
+func (r *tokenReviewer) AuthenticateToken(ctx context.Context, token string) (*authenticator.Response, bool, error) {
+	requested, limited := authenticator.AudiencesFrom(ctx)
+	review := &authenticationv1.TokenReview{
+		Spec: authenticationv1.TokenReviewSpec{
+			Token:     token,
+			Audiences: requested,
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	var answer *authenticationv1.TokenReview
+	if err := retryReview(ctx, func() (err error) {
+		answer, err = r.client.Create(ctx, review, metav1.CreateOptions{})
+		return err
+	}); err != nil {
+		return nil, false, errors.Wrap(err, "failed to review the token")
+	}
+	status := answer.Status
+
+	// The token is valid for a requested audience only when the answer lists
+	// that audience. An answer without audiences, as an API server that
+	// ignores the requested ones gives, is not taken as valid for them.
+	var audiences authenticator.Audiences
+	if limited {
+		audiences = requested.Intersect(status.Audiences)
+		if len(audiences) == 0 {
+			return nil, false, nil
+		}
+	}
+
+	if !status.Authenticated {
+		if status.Error != "" {
+			return nil, false, errors.New(status.Error)
+		}
+		return nil, false, nil
+	}
+
+	var extra map[string][]string
+	if status.User.Extra != nil {
+		extra = make(map[string][]string, len(status.User.Extra))
+		for key, values := range status.User.Extra {
+			extra[key] = values
+		}
+	}
+	// Every authenticated caller is in this group, whether or not the answer
+	// says so.
+	groups := status.User.Groups
+	if !slices.Contains(groups, user.AllAuthenticated) {
+		groups = append(slices.Clone(groups), user.AllAuthenticated)
+	}
+	return &authenticator.Response{
+		Audiences: audiences,
+		User: &user.DefaultInfo{
+			Name:   status.User.Username,
+			UID:    status.User.UID,
+			Groups: groups,
+			Extra:  extra,
+		},
+	}, true, nil
+}
+
+// accessReviewer asks the Kubernetes API server whether a caller holds a
+// permission, and remembers the answers for authReviewCacheTTL.
+type accessReviewer struct {
+	client   authorizationv1client.SubjectAccessReviewInterface
+	verdicts *utilcache.Expiring
+}
+
+// Authorize is bounded in time by the context of its caller.
+func (r *accessReviewer) Authorize(ctx context.Context, attrs authorizer.Attributes) (authorizer.Decision, string, error) {
+	review := &authorizationv1.SubjectAccessReview{Spec: accessReviewSpecOf(attrs)}
+
+	// The spec holds the identity of the caller and no credential. The
+	// encoding has to be the same for equal specs: encoding/json sorts the
+	// keys of the extra fields.
+	key, err := json.Marshal(review.Spec)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create the delegating authenticator")
+		return authorizer.DecisionNoOpinion, "", errors.Wrap(err, "failed to build the cache key of the access review")
 	}
 
-	authz, err := authorizerfactory.DelegatingAuthorizerConfig{
-		SubjectAccessReviewClient: kubeClient.AuthorizationV1(),
-		AllowCacheTTL:             authReviewCacheTTL,
-		DenyCacheTTL:              authReviewCacheTTL,
-		WebhookRetryBackoff:       &backoff,
-	}.New()
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create the delegating authorizer")
+	var status authorizationv1.SubjectAccessReviewStatus
+	if cached, ok := r.verdicts.Get(string(key)); ok {
+		status = cached.(authorizationv1.SubjectAccessReviewStatus)
+	} else {
+		var answer *authorizationv1.SubjectAccessReview
+		if err := retryReview(ctx, func() (err error) {
+			answer, err = r.client.Create(ctx, review, metav1.CreateOptions{})
+			return err
+		}); err != nil {
+			return authorizer.DecisionNoOpinion, "", errors.Wrap(err, "failed to review the access")
+		}
+		status = answer.Status
+		r.verdicts.Set(string(key), status, authReviewCacheTTL)
 	}
 
-	return NewAuth(mode, namespace, authn, authz, logger), nil
+	switch {
+	case status.Denied && status.Allowed:
+		return authorizer.DecisionDeny, status.Reason, errors.New("the access review answered with both allow and deny")
+	case status.Denied:
+		return authorizer.DecisionDeny, status.Reason, nil
+	case status.Allowed:
+		return authorizer.DecisionAllow, status.Reason, nil
+	}
+	return authorizer.DecisionNoOpinion, status.Reason, nil
+}
+
+func accessReviewSpecOf(attrs authorizer.Attributes) authorizationv1.SubjectAccessReviewSpec {
+	spec := authorizationv1.SubjectAccessReviewSpec{}
+	if caller := attrs.GetUser(); caller != nil {
+		spec.User = caller.GetName()
+		spec.UID = caller.GetUID()
+		spec.Groups = caller.GetGroups()
+		if extra := caller.GetExtra(); extra != nil {
+			spec.Extra = make(map[string]authorizationv1.ExtraValue, len(extra))
+			for key, values := range extra {
+				spec.Extra[key] = values
+			}
+		}
+	}
+	if !attrs.IsResourceRequest() {
+		spec.NonResourceAttributes = &authorizationv1.NonResourceAttributes{
+			Path: attrs.GetPath(),
+			Verb: attrs.GetVerb(),
+		}
+		return spec
+	}
+	spec.ResourceAttributes = &authorizationv1.ResourceAttributes{
+		Namespace:   attrs.GetNamespace(),
+		Verb:        attrs.GetVerb(),
+		Group:       attrs.GetAPIGroup(),
+		Version:     attrs.GetAPIVersion(),
+		Resource:    attrs.GetResource(),
+		Subresource: attrs.GetSubresource(),
+		Name:        attrs.GetName(),
+	}
+	return spec
+}
+
+// retryReview makes a review call again while it fails with a transient
+// error, until ctx ends or authReviewBackoff is used up. It returns the error
+// of the last attempt, so that the caller sees why the review failed.
+func retryReview(ctx context.Context, review func() error) error {
+	backoff := authReviewBackoff
+	for {
+		err := review()
+		if err == nil || !isTransientReviewError(err) || backoff.Steps <= 1 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff.Step()):
+		}
+	}
+}
+
+func isTransientReviewError(err error) bool {
+	if utilnet.IsConnectionReset(err) || utilnet.IsHTTP2ConnectionLost(err) ||
+		apierrors.IsInternalError(err) || apierrors.IsTimeout(err) || apierrors.IsTooManyRequests(err) {
+		return true
+	}
+	_, delay := apierrors.SuggestsClientDelay(err)
+	return delay
 }

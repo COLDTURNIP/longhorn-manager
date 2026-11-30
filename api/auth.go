@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -110,29 +109,14 @@ func UserFromContext(ctx context.Context) (user.Info, bool) {
 	return caller, ok
 }
 
-const (
-	headerAuthorization     = "Authorization"
-	headerWebsocketProtocol = "Sec-Websocket-Protocol"
-
-	// websocketBearerProtocolPrefix marks the websocket subprotocol in which
-	// the authenticator also accepts a bearer token.
-	websocketBearerProtocolPrefix = "base64url.bearer.authorization.k8s.io."
-)
-
-// callerCredential is the headers of a request that can hold a bearer token,
-// as the caller sent them.
-type callerCredential struct {
-	authorization      []string
-	websocketProtocols []string
-}
+const headerAuthorization = "Authorization"
 
 type authCredentialKey struct{}
 
-func callerCredentialOf(req *http.Request) callerCredential {
-	return callerCredential{
-		authorization:      slices.Clone(req.Header.Values(headerAuthorization)),
-		websocketProtocols: slices.Clone(req.Header.Values(headerWebsocketProtocol)),
-	}
+// callerCredentialOf returns the header of a request that holds the bearer
+// token, as the caller sent it.
+func callerCredentialOf(req *http.Request) []string {
+	return slices.Clone(req.Header.Values(headerAuthorization))
 }
 
 // forwardCallerCredential puts the credential the caller was authenticated
@@ -140,40 +124,17 @@ func callerCredentialOf(req *http.Request) callerCredential {
 // longhorn-manager, which authenticates and authorizes the caller again. A
 // request that was not authenticated keeps the headers it came with.
 func forwardCallerCredential(req *http.Request) {
-	credential, ok := req.Context().Value(authCredentialKey{}).(callerCredential)
-	if !ok {
+	credential, ok := req.Context().Value(authCredentialKey{}).([]string)
+	if !ok || len(credential) == 0 {
 		return
 	}
-	if len(credential.authorization) > 0 {
-		req.Header[headerAuthorization] = slices.Clone(credential.authorization)
-	}
-	if len(credential.websocketProtocols) > 0 {
-		req.Header[headerWebsocketProtocol] = slices.Clone(credential.websocketProtocols)
-	}
+	req.Header[headerAuthorization] = slices.Clone(credential)
 }
 
 // dropCallerCredential removes the caller's credential from a request that is
 // about to be forwarded to a data-plane pod, which must never see it.
 func dropCallerCredential(req *http.Request) {
 	req.Header.Del(headerAuthorization)
-
-	protocolHeaders := req.Header.Values(headerWebsocketProtocol)
-	if len(protocolHeaders) == 0 {
-		return
-	}
-	var kept []string
-	for _, protocolHeader := range protocolHeaders {
-		for protocol := range strings.SplitSeq(protocolHeader, ",") {
-			if protocol = strings.TrimSpace(protocol); !strings.HasPrefix(protocol, websocketBearerProtocolPrefix) {
-				kept = append(kept, protocol)
-			}
-		}
-	}
-	if len(kept) == 0 {
-		req.Header.Del(headerWebsocketProtocol)
-		return
-	}
-	req.Header.Set(headerWebsocketProtocol, strings.Join(kept, ", "))
 }
 
 // Middleware authenticates every request that is not for an open route and
