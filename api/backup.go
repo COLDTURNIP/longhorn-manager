@@ -309,14 +309,9 @@ func (s *Server) backupListAll(apiContext *api.ApiContext) (*client.GenericColle
 	return toBackupCollection(bs), nil
 }
 
-func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request) error {
-	var input BackupInput
-
+func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request, input *BackupInput) error {
 	apiContext := api.GetApiContext(req)
 
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 	if input.Name == "" {
 		return errors.New("empty backup name is not allowed")
 	}
@@ -335,14 +330,9 @@ func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request) error {
 	return nil
 }
 
-func (s *Server) BackupDelete(w http.ResponseWriter, req *http.Request) error {
-	var input BackupInput
-
+func (s *Server) BackupDelete(w http.ResponseWriter, req *http.Request, input *BackupInput) error {
 	apiContext := api.GetApiContext(req)
 
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 	if input.Name == "" {
 		return errors.New("empty backup name is not allowed")
 	}

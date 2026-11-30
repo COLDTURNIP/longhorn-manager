@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/cockroachdb/errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/manager"
 	"github.com/longhorn/longhorn-manager/metrics_collector/registry"
+	"github.com/longhorn/longhorn-manager/types"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
@@ -64,14 +66,16 @@ func NewRouter(s *Server) *mux.Router {
 //   - an action that changes an object needs "update" on the resource that
 //     owns the action, or on the resource it writes when that is another one;
 //   - "create" checks never carry an object name;
-//   - a check without NameFromURL covers every object of the resource. That
-//     is also how an object that is named in the request body is covered.
+//   - a check without NameFromURL covers every object of the resource.
 //   - a forwarded route is declared around its forwarder, so that the checks
 //     pass before the target of the forwarding is looked up.
 //   - a check on an object that only the request body or the cluster state
 //     names is returned by a callback (withInput), which gets the decoded
 //     body. The kinds of checks it may return are declared next to it, and
 //     the handler gets the same decoded body instead of reading it again.
+//   - an object the body names may have to belong to the object the URL
+//     names. That condition is declared with onlyIf next to the callback, and
+//     is evaluated once the checks have passed.
 func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	schemas := NewSchema()
 	r := mux.NewRouter().StrictSlash(true)
@@ -117,7 +121,23 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/volumes", checks{list("volumes")}, s.VolumeList)
 	rt.handle("GET", "/v1/volumes/{name}", checks{get("volumes").NameFromURL("name")}, s.VolumeGet)
 	rt.handle("DELETE", "/v1/volumes/{name}", checks{del("volumes").NameFromURL("name")}, s.VolumeDelete)
-	rt.handle("POST", "/v1/volumes", checks{create("volumes")}, forwardToDefaultEngineImageNode(s.VolumeCreate))
+	// A volume that names a backing image which does not exist gets it
+	// restored from its backup.
+	rt.handleInput("POST", "/v1/volumes", checks{create("volumes")}, withInput(
+		checks{
+			create("backingimages").When("the body names a backing image that does not exist, which is then restored from its backup"),
+		},
+		func(_ *http.Request, input *Volume) (checks, error) {
+			if input.BackingImage == "" {
+				return nil, nil
+			}
+			if _, err := s.m.GetBackingImage(input.BackingImage); err == nil {
+				return nil, nil
+			} else if !datastore.ErrorIsNotFound(err) {
+				return nil, errors.Wrapf(err, "failed to get backing image %v", input.BackingImage)
+			}
+			return checks{create("backingimages")}, nil
+		}, s.VolumeCreate).forwardedBy(forwardToDefaultEngineImageNode))
 
 	// Objects of Kubernetes itself that an endpoint reads or writes for its
 	// caller. Which one is known only from the request body or the cluster
@@ -149,9 +169,56 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction := func(action string, required checks, h HandleFuncWithError) {
 		rt.action("/v1/volumes/{name}", action, required, h)
 	}
+	volumeActionInput := func(action string, required checks, in inputRoute) {
+		rt.actionInput("/v1/volumes/{name}", action, required, in)
+	}
+	// replicaOfURLVolume and snapshotOfURLVolume refuse an object of another
+	// volume than the one in the URL. An action on a volume names its
+	// replica or snapshot in the body, and acts on it whatever its volume.
+	const (
+		replicaOfURLVolumeRule  = "the replica the body names is a replica of the volume in the URL"
+		snapshotOfURLVolumeRule = "the snapshot the body names, when it exists, is a snapshot of the volume in the URL"
+	)
+	replicaOfURLVolume := func(req *http.Request, input *ReplicaRemoveInput) (string, error) {
+		volumeName := mux.Vars(req)["name"]
+		replicas, err := s.m.GetReplicas(volumeName)
+		if err != nil {
+			return "", errors.Wrapf(err, "failed to list the replicas of volume %v", volumeName)
+		}
+		if _, ok := replicas[input.Name]; !ok {
+			return fmt.Sprintf("replica %q is not a replica of volume %q", input.Name, volumeName), nil
+		}
+		return "", nil
+	}
+	snapshotOfURLVolume := func(req *http.Request, input *SnapshotCRInput) (string, error) {
+		volumeName := mux.Vars(req)["name"]
+		snapshot, err := s.m.GetSnapshotCR(input.Name)
+		if err != nil {
+			if datastore.ErrorIsNotFound(err) {
+				// The handler answers for a snapshot that does not exist.
+				return "", nil
+			}
+			return "", errors.Wrapf(err, "failed to get snapshot %v", input.Name)
+		}
+		if snapshot.Spec.Volume != volumeName {
+			return fmt.Sprintf("snapshot %q is not a snapshot of volume %q", input.Name, volumeName), nil
+		}
+		return "", nil
+	}
+
 	volumeAction("attach", checks{updateVolumeAttachment, updateVolume}, s.VolumeAttach)
 	volumeAction("detach", checks{updateVolumeAttachment, updateVolume}, s.VolumeDetach)
-	volumeAction("salvage", checks{updateVolume, update("replicas")}, s.VolumeSalvage)
+	// Salvaging updates the replicas it is given. The handler refuses a
+	// replica of another volume itself.
+	volumeActionInput("salvage", checks{updateVolume}, withInput(
+		checks{update("replicas").NameFrom("body: each of names")},
+		func(_ *http.Request, input *SalvageInput) (checks, error) {
+			required := make(checks, 0, len(input.Names))
+			for _, name := range input.Names {
+				required = append(required, update("replicas").Named(name))
+			}
+			return required, nil
+		}, s.VolumeSalvage))
 	volumeAction("updateDataLocality", checks{updateVolume}, s.VolumeUpdateDataLocality)
 	volumeAction("updateAccessMode", checks{updateVolume}, s.VolumeUpdateAccessMode)
 	volumeAction("updateUnmapMarkSnapChainRemoved", checks{updateVolume}, s.VolumeUpdateUnmapMarkSnapChainRemoved)
@@ -163,7 +230,24 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("updateReplicaSoftAntiAffinity", checks{updateVolume}, s.VolumeUpdateReplicaSoftAntiAffinity)
 	volumeAction("updateReplicaZoneSoftAntiAffinity", checks{updateVolume}, s.VolumeUpdateReplicaZoneSoftAntiAffinity)
 	volumeAction("updateReplicaDiskSoftAntiAffinity", checks{updateVolume}, s.VolumeUpdateReplicaDiskSoftAntiAffinity)
-	volumeAction("activate", checks{updateVolume}, s.VolumeActivate)
+	// Activating a standby volume asks for a synchronization of its backup
+	// volume, which is an update of that backup volume.
+	volumeActionInput("activate", checks{updateVolume}, withInput(
+		checks{
+			update("backupvolumes").NameFrom("cluster state: the backup volume of the volume on its backup target").
+				When("that backup volume exists"),
+		},
+		func(req *http.Request, _ *ActivateInput) (checks, error) {
+			volume, err := volumeOfURL(req)
+			if err != nil {
+				return nil, err
+			}
+			backupVolumeName, err := s.m.BackupVolumeSyncedOnActivation(volume)
+			if err != nil || backupVolumeName == "" {
+				return nil, err
+			}
+			return checks{update("backupvolumes").Named(backupVolumeName)}, nil
+		}, s.VolumeActivate))
 	// Expanding a volume in use by Kubernetes resizes its claim, which makes
 	// Kubernetes ask for the expansion of the volume in turn.
 	rt.actionInput("/v1/volumes/{name}", "expand", checks{updateVolume}, withInput(
@@ -191,8 +275,16 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("updateSnapshotDataIntegrity", checks{updateVolume}, s.VolumeUpdateSnapshotDataIntegrity)
 	volumeAction("updateBackupCompressionMethod", checks{updateVolume}, s.VolumeUpdateBackupCompressionMethod)
 	volumeAction("updateFreezeFilesystemForSnapshot", checks{updateVolume}, s.VolumeUpdateFreezeFilesystemForSnapshot)
-	volumeAction("updateBackupTargetName", checks{updateVolume}, s.VolumeUpdateBackupTargetName)
-	volumeAction("replicaRemove", checks{updateVolume, del("replicas")}, s.ReplicaRemove)
+	// The backups of the volume go to the backup target the body names,
+	// with the credential of that target.
+	volumeActionInput("updateBackupTargetName", checks{updateVolume}, withInput(
+		checks{get("backuptargets").NameFrom("body: backupTargetName")},
+		bodyNamed(get("backuptargets"), func(input *UpdateBackupTargetInput) string { return input.BackupTargetName }),
+		s.VolumeUpdateBackupTargetName))
+	volumeActionInput("replicaRemove", checks{updateVolume}, withInput(
+		checks{del("replicas").NameFrom("body: name")},
+		bodyNamed(del("replicas"), func(input *ReplicaRemoveInput) string { return input.Name }),
+		s.ReplicaRemove).onlyIf(replicaOfURLVolumeRule, replicaOfURLVolume))
 
 	volumeAction("engineUpgrade", checks{updateVolume}, s.EngineUpgrade)
 
@@ -202,14 +294,28 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("snapshotCreate", checks{updateVolume, create("snapshots")}, forwardToVolumeOwner(s.SnapshotCreate))
 	volumeAction("snapshotList", checks{getVolume}, forwardToVolumeOwner(s.SnapshotList))
 	volumeAction("snapshotGet", checks{getVolume}, forwardToVolumeOwner(s.SnapshotGet))
-	volumeAction("snapshotDelete", checks{updateVolume, del("snapshots")}, forwardToVolumeOwner(s.SnapshotDelete))
+	// The snapshot is deleted in the engine of the volume in the URL, so it
+	// is one of that volume.
+	volumeActionInput("snapshotDelete", checks{updateVolume}, withInput(
+		checks{del("snapshots").NameFrom("body: name")},
+		bodyNamed(del("snapshots"), func(input *SnapshotInput) string { return input.Name }),
+		s.SnapshotDelete).forwardedBy(forwardToVolumeOwner))
 	volumeAction("snapshotRevert", checks{updateVolume}, forwardToVolumeOwner(s.SnapshotRevert))
 	volumeAction("snapshotBackup", checks{updateVolume, create("backups")}, forwardToVolumeOwner(s.SnapshotBackup))
 
 	volumeAction("snapshotCRCreate", checks{updateVolume, create("snapshots")}, s.SnapshotCRCreate)
 	volumeAction("snapshotCRList", checks{list("snapshots")}, s.SnapshotCRList)
-	volumeAction("snapshotCRGet", checks{get("snapshots")}, s.SnapshotCRGet)
-	volumeAction("snapshotCRDelete", checks{updateVolume, del("snapshots")}, s.SnapshotCRDelete)
+	snapshotCRName := func(input *SnapshotCRInput) string { return input.Name }
+	// Reading a snapshot needs no permission on the volume, only on the
+	// snapshot the body names.
+	volumeActionInput("snapshotCRGet", authenticatedOnly, withInput(
+		checks{get("snapshots").NameFrom("body: name")},
+		bodyNamed(get("snapshots"), snapshotCRName),
+		s.SnapshotCRGet).onlyIf(snapshotOfURLVolumeRule, snapshotOfURLVolume))
+	volumeActionInput("snapshotCRDelete", checks{updateVolume}, withInput(
+		checks{del("snapshots").NameFrom("body: name")},
+		bodyNamed(del("snapshots"), snapshotCRName),
+		s.SnapshotCRDelete).onlyIf(snapshotOfURLVolumeRule, snapshotOfURLVolume))
 
 	rt.actionInput("/v1/volumes/{name}", "pvCreate", checks{updateVolume}, withInput(
 		checks{
@@ -272,9 +378,18 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("DELETE", "/v1/backuptargets/{backupTargetName}", checks{del("backuptargets").NameFromURL("backupTargetName")}, s.BackupTargetDelete)
 	rt.action("/v1/backuptargets/{backupTargetName}", "backupTargetSync", checks{update("backuptargets").NameFromURL("backupTargetName")},
 		forwardToBackupTargetOwner(s.BackupTargetSync))
-	// The backup target that is updated is the one named in the body.
-	rt.actionInput("/v1/backuptargets/{backupTargetName}", "backupTargetUpdate", checks{update("backuptargets")},
-		withInput(checks{credentialSecret}, credentialSecretOf, s.BackupTargetUpdate).forwardedBy(forwardToBackupTargetOwner))
+	// The backup target that is updated is the one named in the body, which
+	// has to be the one in the URL. The permission on the one is then the
+	// permission on the other.
+	rt.actionInput("/v1/backuptargets/{backupTargetName}", "backupTargetUpdate", checks{update("backuptargets").NameFromURL("backupTargetName")},
+		withInput(checks{credentialSecret}, credentialSecretOf, s.BackupTargetUpdate).
+			onlyIf("the backup target the body names is the one in the URL", func(req *http.Request, input *BackupTarget) (string, error) {
+				if urlName := mux.Vars(req)["backupTargetName"]; input.Name != urlName {
+					return fmt.Sprintf("backup target %q in the body is not backup target %q of the URL", input.Name, urlName), nil
+				}
+				return "", nil
+			}).
+			forwardedBy(forwardToBackupTargetOwner))
 
 	rt.handle("GET", "/v1/backupvolumes", checks{list("backupvolumes")}, forwardToDefaultEngineImageNode(s.BackupVolumeList))
 	rt.handle("PUT", "/v1/backupvolumes", checks{update("backupvolumes"), list("backupvolumes")}, forwardToDefaultEngineImageNode(s.BackupVolumeSyncAll))
@@ -286,8 +401,44 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	// The backup actions return and delete backups, not the backup volume.
 	backupVolumeAction("backupList", checks{list("backups")}, s.BackupListByBackupVolume)
 	backupVolumeAction("backupListByVolume", checks{list("backups")}, s.BackupListByVolume)
-	backupVolumeAction("backupGet", checks{get("backups")}, s.BackupGet)
-	backupVolumeAction("backupDelete", checks{get("backupvolumes").NameFromURL("backupVolumeName"), del("backups")}, s.BackupDelete)
+	// backupOfURLBackupVolume refuses a backup of another backup volume than
+	// the one in the URL: the handlers act on the backup the body names,
+	// whatever its backup volume.
+	const backupOfURLBackupVolumeRule = "the backup the body names, when it exists, is a backup of the backup volume in the URL"
+	backupOfURLBackupVolume := func(req *http.Request, input *BackupInput) (string, error) {
+		backupVolumeName := mux.Vars(req)["backupVolumeName"]
+		backup, err := s.m.GetBackup(input.Name)
+		if err != nil || backup == nil {
+			if err == nil || datastore.ErrorIsNotFound(err) {
+				// The handler answers for a backup that does not exist.
+				return "", nil
+			}
+			return "", errors.Wrapf(err, "failed to get backup %v", input.Name)
+		}
+		// A backup volume that does not exist comes back without a volume
+		// name, and has no backup.
+		backupVolume, err := s.m.GetBackupVolume(backupVolumeName)
+		if err != nil {
+			return "", errors.Wrapf(err, "failed to get backup volume %v", backupVolumeName)
+		}
+		belongs := backupVolume.Spec.VolumeName != ""
+		// The labels by which backupList selects the backups of a backup volume.
+		for label, value := range types.GetBackupVolumeWithBackupTargetLabels(backupVolume.Spec.BackupTargetName, backupVolume.Spec.VolumeName) {
+			belongs = belongs && backup.Labels[label] == value
+		}
+		if !belongs {
+			return fmt.Sprintf("backup %q is not a backup of backup volume %q", input.Name, backupVolumeName), nil
+		}
+		return "", nil
+	}
+	backupAction := func(action string, required checks, onBackup check, h HandleFuncWithInput[BackupInput]) {
+		rt.actionInput("/v1/backupvolumes/{backupVolumeName}", action, required, withInput(
+			checks{onBackup.NameFrom("body: name")},
+			bodyNamed(onBackup, func(input *BackupInput) string { return input.Name }),
+			h).onlyIf(backupOfURLBackupVolumeRule, backupOfURLBackupVolume).forwardedBy(forwardToDefaultEngineImageNode))
+	}
+	backupAction("backupGet", authenticatedOnly, get("backups"), s.BackupGet)
+	backupAction("backupDelete", checks{get("backupvolumes").NameFromURL("backupVolumeName")}, del("backups"), s.BackupDelete)
 	backupVolumeAction("backupVolumeSync", checks{update("backupvolumes").NameFromURL("backupVolumeName")}, s.SyncBackupVolume)
 
 	rt.handle("GET", "/v1/nodes", checks{list("nodes")}, s.NodeList)
@@ -320,12 +471,29 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 				When("the body names a Secret or a Secret namespace"),
 			getSecret.NamespaceFrom("body: parameters[secret-namespace]").NameFrom("body: parameters[secret]").
 				When("the parameters name a Secret or a Secret namespace"),
+			// The data of the source ends up in an image that can be
+			// downloaded. Exporting also takes a snapshot of the volume.
+			update("volumes").NameFrom("body: parameters[volume-name]").When("the source type is export-from-volume"),
+			// A clone that keeps the encryption also inherits the Secret
+			// reference of its source image.
+			get("backingimages").NameFrom("body: parameters[backing-image]").When("the source type is clone"),
+			// The backup to restore is given by its URL, not by name.
+			list("backupbackingimages").When("the source type is restore"),
 		},
 		func(_ *http.Request, input *BackingImage) (checks, error) {
-			return append(
+			required := append(
 				secretReference(input.SecretNamespace, input.Secret),
 				secretReference(input.Parameters[longhorn.DataSourceTypeCloneParameterSecretNamespace], input.Parameters[longhorn.DataSourceTypeCloneParameterSecret])...,
-			), nil
+			)
+			switch longhorn.BackingImageDataSourceType(input.SourceType) {
+			case longhorn.BackingImageDataSourceTypeExportFromVolume:
+				required = append(required, update("volumes").Named(input.Parameters[longhorn.DataSourceTypeExportFromVolumeParameterVolumeName]))
+			case longhorn.BackingImageDataSourceTypeClone:
+				required = append(required, get("backingimages").Named(input.Parameters[longhorn.DataSourceTypeCloneParameterBackingImage]))
+			case longhorn.BackingImageDataSourceTypeRestore:
+				required = append(required, list("backupbackingimages"))
+			}
+			return required, nil
 		}, s.BackingImageCreate))
 	rt.handle("DELETE", "/v1/backingimages/{name}", checks{del("backingimages").NameFromURL("name")}, s.BackingImageDelete)
 	updateBackingImage := update("backingimages").NameFromURL("name")
@@ -386,7 +554,10 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/systembackups/{name}", checks{get("systembackups").NameFromURL("name")}, s.SystemBackupGet)
 	rt.handle("DELETE", "/v1/systembackups/{name}", checks{del("systembackups").NameFromURL("name")}, s.SystemBackupDelete)
 
-	rt.handle("POST", "/v1/systemrestores", checks{create("systemrestores"), get("systembackups")}, s.SystemRestoreCreate)
+	rt.handleInput("POST", "/v1/systemrestores", checks{create("systemrestores")}, withInput(
+		checks{get("systembackups").NameFrom("body: systemBackup")},
+		bodyNamed(get("systembackups"), func(input *SystemRestoreInput) string { return input.SystemBackup }),
+		s.SystemRestoreCreate))
 	rt.handle("GET", "/v1/systemrestores", checks{list("systemrestores")}, s.SystemRestoreList)
 	rt.handle("GET", "/v1/systemrestores/{name}", checks{get("systemrestores").NameFromURL("name")}, s.SystemRestoreGet)
 	rt.handle("DELETE", "/v1/systemrestores/{name}", checks{del("systemrestores").NameFromURL("name")}, s.SystemRestoreDelete)

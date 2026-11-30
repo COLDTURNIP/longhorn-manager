@@ -74,6 +74,8 @@ const (
 	// authCheckInput is the step that works out the checks which depend on
 	// the request input.
 	authCheckInput = "input"
+	// authCheckInputRule is the condition a route sets on its request input.
+	authCheckInputRule = "input rule"
 )
 
 // Auth authenticates REST API callers with their Kubernetes bearer token and
@@ -515,6 +517,41 @@ func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declara
 		return true, nil
 	}
 	return a.allowed(rw, req, declaration, caller, required), nil
+}
+
+// inputRuleHolds reports whether the handler may run with the request input
+// it was given, as far as the condition the route sets on that input goes.
+// verify returns why the input is refused, or nothing. It runs after every
+// check has passed. When inputRuleHolds returns false without an error, the
+// response has been written.
+func (a *Auth) inputRuleHolds(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, verify func() (string, error)) (bool, error) {
+	if a.mode == AuthModeDisabled {
+		return true, nil
+	}
+	caller, ok := UserFromContext(req.Context())
+	if !ok {
+		// Only in audit mode: authorize has refused the request otherwise.
+		return true, nil
+	}
+
+	check := authCheckInputRule + ": " + declaration.inputRule
+	refusal, err := verify()
+	switch {
+	case err != nil:
+		a.logDecision(declaration.key(), caller, check, authVerdictError, err.Error())
+		if a.mode == AuthModeEnforced {
+			return false, err
+		}
+	case refusal != "":
+		a.logDecision(declaration.key(), caller, check, authVerdictDeny, refusal)
+		if a.mode == AuthModeEnforced {
+			writeAuthError(rw, http.StatusForbidden, refusal)
+			return false, nil
+		}
+	default:
+		a.logDecision(declaration.key(), caller, check, authVerdictAllow, "")
+	}
+	return true, nil
 }
 
 // allowed asks for every check and reports whether the handler may run. When

@@ -35,6 +35,9 @@ type routeDeclaration struct {
 	// may ask for on top of the required ones. Their objects are known only
 	// once the request input is decoded.
 	fromInput checks
+	// inputRule describes the condition the request input must meet besides
+	// the checks, in words, and is empty when there is none.
+	inputRule string
 }
 
 func (d *routeDeclaration) key() string {
@@ -146,6 +149,7 @@ func (g *routeRegistrar) handleHTTP(method, path string, required checks, h http
 func (g *routeRegistrar) handleInput(method, path string, required checks, in inputRoute) {
 	declaration := g.registry.declare(method, path, "", required)
 	declaration.fromInput = in.declares()
+	declaration.inputRule = in.ruleDescription()
 	g.router.Methods(method).Path(path).Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
 }
 
@@ -154,6 +158,7 @@ func (g *routeRegistrar) handleInput(method, path string, required checks, in in
 func (g *routeRegistrar) actionInput(path, action string, required checks, in inputRoute) {
 	declaration := g.registry.declare(http.MethodPost, path, action, required)
 	declaration.fromInput = in.declares()
+	declaration.inputRule = in.ruleDescription()
 	g.router.Methods(http.MethodPost).Path(path).Queries(routeActionQuery, action).
 		Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
 }

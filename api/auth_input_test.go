@@ -575,21 +575,7 @@ func wrote(actions []clienttesting.Action, verb, resource string) bool {
 func TestAuthEndpointsWithInputChecks(t *testing.T) {
 	updateVolume := askedCheck{verb: "update", group: lhGroup, resource: "volumes", namespace: authTestNamespace, name: inputTestVolume}
 
-	testCases := []struct {
-		name   string
-		setup  func(c inputTestCluster)
-		method string
-		path   string
-		body   string
-		// urlChecks are the checks the route alone determines.
-		urlChecks []askedCheck
-		// inputChecks are the checks the request input adds.
-		inputChecks []askedCheck
-		// ran reports whether the handler has done its work.
-		ran func(env *authTestEnv) bool
-		// expectStatus is the answer to a caller that holds every permission.
-		expectStatus int
-	}{
+	runInputCheckCases(t, []inputCheckCase{
 		{
 			name:        "PV create",
 			setup:       func(c inputTestCluster) { c.volume(nil) },
@@ -730,7 +716,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 			method:    "POST",
 			path:      "/v1/backuptargets/target-1?action=backupTargetUpdate",
 			body:      `{"name":"target-1","backupTargetURL":"s3://bucket@region/","credentialSecret":"s3-credentials","pollInterval":"300"}`,
-			urlChecks: []askedCheck{{verb: "update", group: lhGroup, resource: "backuptargets", namespace: authTestNamespace}},
+			urlChecks: []askedCheck{{verb: "update", group: lhGroup, resource: "backuptargets", namespace: authTestNamespace, name: inputTestBackupTarget}},
 			inputChecks: []askedCheck{
 				{verb: "get", resource: "secrets", namespace: authTestNamespace, name: "s3-credentials"},
 			},
@@ -767,6 +753,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 			urlChecks: []askedCheck{{verb: "create", group: lhGroup, resource: "backingimages", namespace: authTestNamespace}},
 			inputChecks: []askedCheck{
 				{verb: "get", resource: "secrets", namespace: "tenant-b", name: "key"},
+				{verb: "get", group: lhGroup, resource: "backingimages", namespace: authTestNamespace, name: "image-1"},
 			},
 			ran: func(env *authTestEnv) bool {
 				return wrote(env.lhClient.Actions(), "create", "backingimages")
@@ -827,26 +814,64 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 			},
 			expectStatus: http.StatusOK,
 		},
-	}
+	})
+}
 
-	// build returns the fake cluster of a test case, with a caller that
-	// holds exactly the given permissions.
-	build := func(t *testing.T, mode AuthMode, setup func(inputTestCluster), granted []askedCheck) (*authTestEnv, *policyAuthorizer) {
-		t.Helper()
-		authz := &policyAuthorizer{allow: func(question askedCheck) bool { return slices.Contains(granted, question) }}
-		env := &authTestEnv{
-			authn: &fakeAuthenticator{},
-			// The forwarder of the backup target finds its owner on this node.
-			locator: &fakeNodeLocator{addresses: map[string]string{authTestNode: "example.com"}},
-		}
-		env.build(t, func(logger logrus.FieldLogger) *Auth {
-			return NewAuth(mode, authTestNamespace, env.authn, authz, logger)
-		})
-		setup(inputTestCluster{t: t, env: env})
-		env.kubeClient.ClearActions()
-		env.lhClient.ClearActions()
-		return env, authz
+// inputCheckCase is an endpoint whose permissions depend on its request
+// input, with a request that names the objects it acts on.
+type inputCheckCase struct {
+	name   string
+	setup  func(c inputTestCluster)
+	method string
+	path   string
+	body   string
+	// urlChecks are the checks the route alone determines.
+	urlChecks []askedCheck
+	// inputChecks are the checks the request input adds.
+	inputChecks []askedCheck
+	// ran reports whether the handler has done its work. It is nil for a
+	// handler that leaves no trace in the fake cluster: the status of the
+	// answer then tells whether it ran.
+	ran func(env *authTestEnv) bool
+	// expectStatus is the answer to a caller that holds every permission.
+	expectStatus int
+}
+
+func (tc inputCheckCase) assertRan(t *testing.T, env *authTestEnv, expect bool) {
+	t.Helper()
+	if tc.ran == nil {
+		return
 	}
+	if expect {
+		assert.True(t, tc.ran(env), "the handler must run")
+	} else {
+		assert.False(t, tc.ran(env), "the handler must not run")
+	}
+}
+
+// buildInputCheckEnv returns a fake cluster with a caller that holds exactly
+// the given permissions.
+func buildInputCheckEnv(t *testing.T, mode AuthMode, setup func(inputTestCluster), granted []askedCheck) (*authTestEnv, *policyAuthorizer) {
+	t.Helper()
+	authz := &policyAuthorizer{allow: func(question askedCheck) bool { return slices.Contains(granted, question) }}
+	env := &authTestEnv{
+		authn: &fakeAuthenticator{},
+		// The forwarders find their target on this node.
+		locator: &fakeNodeLocator{addresses: map[string]string{authTestNode: "example.com"}},
+	}
+	env.build(t, func(logger logrus.FieldLogger) *Auth {
+		return NewAuth(mode, authTestNamespace, env.authn, authz, logger)
+	})
+	setup(inputTestCluster{t: t, env: env})
+	env.kubeClient.ClearActions()
+	env.lhClient.ClearActions()
+	return env, authz
+}
+
+// runInputCheckCases verifies for each endpoint that with the permissions of
+// its URL alone the handler does not run, and with all of them it does.
+func runInputCheckCases(t *testing.T, testCases []inputCheckCase) {
+	build := buildInputCheckEnv
 
 	for _, tc := range testCases {
 		all := slices.Concat(tc.urlChecks, tc.inputChecks)
@@ -858,7 +883,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 
 			assert.Equal(t, tc.expectStatus, rec.Code, rec.Body.String())
 			assert.Equal(t, all, authz.questions())
-			assert.True(t, tc.ran(env), "the handler must run")
+			tc.assertRan(t, env, true)
 		})
 		// Each permission the input adds is needed on its own.
 		for i, missing := range tc.inputChecks {
@@ -870,7 +895,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 				assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 				assert.Contains(t, rec.Body.String(), `user \"alice\" is not allowed to `+missing.verb+" "+missing.resource)
 				assert.Equal(t, all[:len(tc.urlChecks)+i+1], authz.questions())
-				assert.False(t, tc.ran(env), "the handler must not run")
+				tc.assertRan(t, env, false)
 			})
 		}
 		if len(tc.inputChecks) > 0 {
@@ -880,7 +905,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 				rec := env.do(tc.method, tc.path, tokenDedicatedAudience, tc.body)
 
 				assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-				assert.False(t, tc.ran(env), "the handler must not run")
+				tc.assertRan(t, env, false)
 			})
 		}
 		t.Run(tc.name+", disabled mode", func(t *testing.T) {
@@ -890,7 +915,7 @@ func TestAuthEndpointsWithInputChecks(t *testing.T) {
 
 			assert.Equal(t, tc.expectStatus, rec.Code, rec.Body.String())
 			assert.Empty(t, authz.questions())
-			assert.True(t, tc.ran(env), "the handler must run")
+			tc.assertRan(t, env, true)
 		})
 	}
 }
@@ -993,7 +1018,7 @@ func TestAuthBackupTargetUpdateIsForwardedWithOriginalBody(t *testing.T) {
 		rec := env.do("POST", "/v1/backuptargets/target-1?action=backupTargetUpdate", tokenDedicatedAudience, body)
 
 		assert.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
-		assert.Equal(t, []string{"update backuptargets ", "get secrets s3-credentials"}, authz.questions())
+		assert.Equal(t, []string{"update backuptargets target-1", "get secrets s3-credentials"}, authz.questions())
 		received := peer.received()
 		require.Len(t, received, 1)
 		assert.Equal(t, body, received[0].body)
@@ -1051,6 +1076,9 @@ func TestAuthRegistryListsInputChecks(t *testing.T) {
 	assert.Equal(t, []string{
 		"get secrets | namespace: body: secretNamespace | name: body: secret | when: the body names a Secret or a Secret namespace",
 		"get secrets | namespace: body: parameters[secret-namespace] | name: body: parameters[secret] | when: the parameters name a Secret or a Secret namespace",
+		"update volumes | namespace:  | name: body: parameters[volume-name] | when: the source type is export-from-volume",
+		"get backingimages | namespace:  | name: body: parameters[backing-image] | when: the source type is clone",
+		"list backupbackingimages | namespace:  | name:  | when: the source type is restore",
 	}, describe("POST /v1/backingimages"))
 	assert.Equal(t, []string{
 		"get secrets | namespace: body: secretNamespace | name: body: secret | when: the body names a Secret or a Secret namespace",
@@ -1062,5 +1090,5 @@ func TestAuthRegistryListsInputChecks(t *testing.T) {
 			withInputChecks = append(withInputChecks, key)
 		}
 	}
-	assert.Len(t, withInputChecks, 7, "only the endpoints with input checks take the decoded input")
+	assert.Len(t, withInputChecks, 18, "only the endpoints with input checks take the decoded input")
 }
