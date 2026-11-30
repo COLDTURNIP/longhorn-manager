@@ -103,7 +103,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 
 	rt.handle("GET", "/v1/settings", checks{list("settings")}, s.SettingList)
 	rt.handle("GET", "/v1/settings/{name}", checks{get("settings").NameFromURL("name")}, s.SettingGet)
-	rt.handle("PUT", "/v1/settings/{name}", checks{update("settings").NameFromURL("name")}, s.SettingSet)
+	rt.handle("PUT", "/v1/settings/{name}", checks{update("settings").NameFromURL("name")}, s.SettingSet).
+		administrationEquivalent("Settings choose the node selector, the tolerations, the priority class, and the registry Secret of the privileged pods Longhorn runs on the nodes.")
 
 	forwardToVolumeOwner := func(h HandleFuncWithError) HandleFuncWithError {
 		return s.fwd.Handler(s.fwd.HandleProxyRequestByNodeID, s.fwd.GetHTTPAddressByNodeID(OwnerIDFromVolume(s.m)), h)
@@ -445,12 +446,14 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/nodes/{name}", checks{get("nodes").NameFromURL("name")}, s.NodeGet)
 	rt.handle("PUT", "/v1/nodes/{name}", checks{update("nodes").NameFromURL("name")}, s.NodeUpdate)
 	rt.handle("DELETE", "/v1/nodes/{name}", checks{del("nodes").NameFromURL("name")}, s.NodeDelete)
-	rt.action("/v1/nodes/{name}", "diskUpdate", checks{update("nodes").NameFromURL("name")}, s.DiskUpdate)
+	rt.action("/v1/nodes/{name}", "diskUpdate", checks{update("nodes").NameFromURL("name")}, s.DiskUpdate).
+		administrationEquivalent("Any host path or block device of the node becomes a Longhorn disk, which Longhorn then writes to as root.")
 
 	rt.handle("GET", "/v1/engineimages", checks{list("engineimages")}, s.EngineImageList)
 	rt.handle("GET", "/v1/engineimages/{name}", checks{get("engineimages").NameFromURL("name")}, s.EngineImageGet)
 	rt.handle("DELETE", "/v1/engineimages/{name}", checks{del("engineimages").NameFromURL("name")}, s.EngineImageDelete)
-	rt.handle("POST", "/v1/engineimages", checks{create("engineimages")}, s.EngineImageCreate)
+	rt.handle("POST", "/v1/engineimages", checks{create("engineimages")}, s.EngineImageCreate).
+		administrationEquivalent("The container image the caller names runs privileged on every node.")
 
 	rt.handle("GET", "/v1/events", checks{list("events").InCoreGroup()}, s.EventList)
 
@@ -494,7 +497,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 				required = append(required, list("backupbackingimages"))
 			}
 			return required, nil
-		}, s.BackingImageCreate))
+		}, s.BackingImageCreate)).
+		administrationEquivalent("Longhorn downloads the image from a URL the caller chooses, with its own network access, and an export copies the data of a volume into an image that every caller with \"get backingimages\" can download.")
 	rt.handle("DELETE", "/v1/backingimages/{name}", checks{del("backingimages").NameFromURL("name")}, s.BackingImageDelete)
 	updateBackingImage := update("backingimages").NameFromURL("name")
 	rt.action("/v1/backingimages/{name}", "backingImageCleanup", checks{updateBackingImage}, s.BackingImageCleanup)
@@ -541,15 +545,18 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/shards", checks{list("shards")}, s.ShardList)
 	rt.handle("GET", "/v1/shards/{name}", checks{get("shards").NameFromURL("name")}, s.ShardGet)
 
-	rt.handle("POST", "/v1/supportbundles", checks{create("supportbundles")}, s.SupportBundleCreate)
+	rt.handle("POST", "/v1/supportbundles", checks{create("supportbundles")}, s.SupportBundleCreate).
+		administrationEquivalent("The bundle is collected by a pod that is bound to cluster-admin, from every namespace of the cluster.")
 	rt.handle("GET", "/v1/supportbundles", checks{list("supportbundles")}, s.SupportBundleList)
 	rt.handle("GET", "/v1/supportbundles/{name}/{bundleName}", checks{get("supportbundles").NameFromURL("bundleName")}, forwardToNode(s.SupportBundleGet))
 	// Downloading a support bundle deletes it.
 	rt.handle("GET", "/v1/supportbundles/{name}/{bundleName}/download", checks{get("supportbundles").NameFromURL("bundleName"), del("supportbundles").NameFromURL("bundleName")},
-		forwardToNode(s.SupportBundleDownload))
+		forwardToNode(s.SupportBundleDownload)).
+		administrationEquivalent("The bundle holds what a pod bound to cluster-admin collected from every namespace of the cluster.")
 	rt.handle("DELETE", "/v1/supportbundles/{name}/{bundleName}", checks{del("supportbundles").NameFromURL("bundleName")}, forwardToNode(s.SupportBundleDelete))
 
-	rt.handle("POST", "/v1/systembackups", checks{create("systembackups")}, s.SystemBackupCreate)
+	rt.handle("POST", "/v1/systembackups", checks{create("systembackups")}, s.SystemBackupCreate).
+		administrationEquivalent("Longhorn, with its own permissions, backs up volumes and backing images whatever the caller may do with them, and uploads the Longhorn objects, PVs, PVCs, StorageClasses, and RBAC objects of the cluster to the default backup target.")
 	rt.handle("GET", "/v1/systembackups", checks{list("systembackups")}, s.SystemBackupList)
 	rt.handle("GET", "/v1/systembackups/{name}", checks{get("systembackups").NameFromURL("name")}, s.SystemBackupGet)
 	rt.handle("DELETE", "/v1/systembackups/{name}", checks{del("systembackups").NameFromURL("name")}, s.SystemBackupDelete)
@@ -557,7 +564,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handleInput("POST", "/v1/systemrestores", checks{create("systemrestores")}, withInput(
 		checks{get("systembackups").NameFrom("body: systemBackup")},
 		bodyNamed(get("systembackups"), func(input *SystemRestoreInput) string { return input.SystemBackup }),
-		s.SystemRestoreCreate))
+		s.SystemRestoreCreate)).
+		administrationEquivalent("A job with the permissions of Longhorn creates or overwrites what the system backup holds: ClusterRoles, ClusterRoleBindings, CRDs, workloads, PVs, and PVCs.")
 	rt.handle("GET", "/v1/systemrestores", checks{list("systemrestores")}, s.SystemRestoreList)
 	rt.handle("GET", "/v1/systemrestores/{name}", checks{get("systemrestores").NameFromURL("name")}, s.SystemRestoreGet)
 	rt.handle("DELETE", "/v1/systemrestores/{name}", checks{del("systemrestores").NameFromURL("name")}, s.SystemRestoreDelete)

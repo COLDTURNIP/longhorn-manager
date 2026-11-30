@@ -1,7 +1,9 @@
 package api
 
 import (
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -38,6 +40,16 @@ type routeDeclaration struct {
 	// inputRule describes the condition the request input must meet besides
 	// the checks, in words, and is empty when there is none.
 	inputRule string
+	// administration says why holding the permissions of the route amounts
+	// to administering the cluster, and is empty when it does not.
+	administration string
+}
+
+// administrationEquivalent marks a route whose permissions give their holder
+// the means to take over nodes or the cluster, whatever else RBAC denies
+// them. reason says how, for the permission document.
+func (d *routeDeclaration) administrationEquivalent(reason string) {
+	d.administration = reason
 }
 
 func (d *routeDeclaration) key() string {
@@ -82,6 +94,9 @@ func muxRouteKey(route *mux.Route) string {
 // whole API.
 type routeRegistry struct {
 	declarations map[string]*routeDeclaration
+	// keys holds the keys of the declarations in the order of registration,
+	// which is the order of the permission document.
+	keys []string
 	// actionInHandler holds the keys of the routes that match every action,
 	// because their handler dispatches on the action query itself.
 	actionInHandler map[string]bool
@@ -96,6 +111,12 @@ func newRouteRegistry() *routeRegistry {
 
 func (g *routeRegistry) declare(method, path, action string, required checks) *routeDeclaration {
 	declaration := &routeDeclaration{method: method, path: path, action: action, required: required}
+	if _, declared := g.declarations[declaration.key()]; declared {
+		// The router would serve the first of two such routes, with the
+		// permissions of the second.
+		panic("BUG: the route " + declaration.key() + " is declared twice")
+	}
+	g.keys = append(g.keys, declaration.key())
 	g.declarations[declaration.key()] = declaration
 	return declaration
 }
@@ -104,9 +125,18 @@ func (g *routeRegistry) declare(method, path, action string, required checks) *r
 // permissions of each action its handler knows.
 func (g *routeRegistry) declareByAction(method, path string, requiredByAction map[string]checks) {
 	g.actionInHandler[routeKey(method, path, "")] = true
-	for action, required := range requiredByAction {
-		g.declare(method, path, action, required)
+	for _, action := range slices.Sorted(maps.Keys(requiredByAction)) {
+		g.declare(method, path, action, requiredByAction[action])
 	}
+}
+
+// inOrder returns the declarations in the order of registration.
+func (g *routeRegistry) inOrder() []*routeDeclaration {
+	declarations := make([]*routeDeclaration, 0, len(g.keys))
+	for _, key := range g.keys {
+		declarations = append(declarations, g.declarations[key])
+	}
+	return declarations
 }
 
 // find returns the declaration of the route the request matched, or nil, and
@@ -129,9 +159,10 @@ type routeRegistrar struct {
 	registry *routeRegistry
 }
 
-func (g *routeRegistrar) handle(method, path string, required checks, h HandleFuncWithError) {
+func (g *routeRegistrar) handle(method, path string, required checks, h HandleFuncWithError) *routeDeclaration {
 	declaration := g.registry.declare(method, path, "", required)
 	g.router.Methods(method).Path(path).Handler(HandleError(g.schemas, g.auth.guard(declaration, h)))
+	return declaration
 }
 
 // handleHTTP is handle for a handler that builds its own API context.
@@ -146,28 +177,31 @@ func (g *routeRegistrar) handleHTTP(method, path string, required checks, h http
 
 // handleInput is handle for a route whose permissions depend on its request
 // input.
-func (g *routeRegistrar) handleInput(method, path string, required checks, in inputRoute) {
+func (g *routeRegistrar) handleInput(method, path string, required checks, in inputRoute) *routeDeclaration {
 	declaration := g.registry.declare(method, path, "", required)
 	declaration.fromInput = in.declares()
 	declaration.inputRule = in.ruleDescription()
 	g.router.Methods(method).Path(path).Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
+	return declaration
 }
 
 // actionInput is action for an action whose permissions depend on its
 // request input.
-func (g *routeRegistrar) actionInput(path, action string, required checks, in inputRoute) {
+func (g *routeRegistrar) actionInput(path, action string, required checks, in inputRoute) *routeDeclaration {
 	declaration := g.registry.declare(http.MethodPost, path, action, required)
 	declaration.fromInput = in.declares()
 	declaration.inputRule = in.ruleDescription()
 	g.router.Methods(http.MethodPost).Path(path).Queries(routeActionQuery, action).
 		Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
+	return declaration
 }
 
 // action registers one action of a POST on a resource.
-func (g *routeRegistrar) action(path, action string, required checks, h HandleFuncWithError) {
+func (g *routeRegistrar) action(path, action string, required checks, h HandleFuncWithError) *routeDeclaration {
 	declaration := g.registry.declare(http.MethodPost, path, action, required)
 	g.router.Methods(http.MethodPost).Path(path).Queries(routeActionQuery, action).
 		Handler(HandleError(g.schemas, g.auth.guard(declaration, h)))
+	return declaration
 }
 
 // actionsInHandler registers a POST whose handler dispatches on the action
