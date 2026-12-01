@@ -181,7 +181,7 @@ and describes the two ClusterRoles Longhorn installs to grant it.
   on a Longhorn object.
 - Answers in ` + "`enforced`" + ` mode: ` + "`401`" + ` for a missing or rejected token, ` + "`403`" + `
   naming the missing permission, ` + "`503`" + ` when the Kubernetes API server cannot
-  be asked. A request body that cannot be decoded or is larger than 1 MiB,
+  be asked. A request body that cannot be decoded,
   and a failed read of the cluster state for a check, are errors of the
   endpoint itself: ` + "`500`" + `, or ` + "`404`" + ` for an object that does not exist.
 - ` + "`GET /`" + `, ` + "`GET /v1`" + `, and ` + "`GET /metrics`" + ` are open: they need no token in any

@@ -46,7 +46,7 @@ func ParseAuthMode(value string) (AuthMode, error) {
 	case AuthModeDisabled, AuthModeAudit, AuthModeEnforced:
 		return mode, nil
 	}
-	return "", fmt.Errorf("invalid API auth mode %q, must be one of %q, %q, %q",
+	return "", errors.Errorf("invalid API auth mode %q, must be one of %q, %q, %q",
 		value, AuthModeDisabled, AuthModeAudit, AuthModeEnforced)
 }
 
@@ -487,7 +487,7 @@ func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declara
 	if err == nil {
 		for _, c := range required {
 			if !slices.ContainsFunc(declaration.fromInput, c.sameKind) {
-				err = fmt.Errorf("BUG: the route %v asks for %v, which it does not declare", declaration.key(), a.resolve(req, c))
+				err = errors.Errorf("BUG: the route %v asks for %v, which it does not declare", declaration.key(), a.resolve(req, c))
 				break
 			}
 		}
