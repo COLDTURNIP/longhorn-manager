@@ -2,12 +2,18 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"runtime/debug"
 	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/singleflight"
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
@@ -23,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
-	tokencache "k8s.io/apiserver/pkg/authentication/token/cache"
 	authenticationv1client "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 )
@@ -76,11 +81,9 @@ func newKubeAuth(mode AuthMode, namespace string, config *rest.Config, logger lo
 		client:  kubeClient.AuthenticationV1().TokenReviews(),
 		timeout: reviewTimeout,
 	}
-	// The cache keys are hashes of the tokens, and concurrent reviews of one
-	// token are merged into one call. A review that fails is not cached. The
-	// request authenticator reads the token from the Authorization header
+	// The request authenticator reads the token from the Authorization header
 	// only.
-	authn := bearertoken.New(tokencache.New(tokens, false, authReviewCacheTTL, authReviewCacheTTL))
+	authn := bearertoken.New(newTokenCache(tokens, authReviewCacheTTL, logger))
 
 	authz := &accessReviewer{
 		client:   kubeClient.AuthorizationV1().SubjectAccessReviews(),
@@ -90,6 +93,98 @@ func newKubeAuth(mode AuthMode, namespace string, config *rest.Config, logger lo
 	auth := NewAuth(mode, namespace, authn, authz, logger)
 	auth.accessReviewTimeout = reviewTimeout
 	return auth, nil
+}
+
+// tokenCache remembers the answers of a token authenticator for ttl. A review
+// that fails is not remembered.
+type tokenCache struct {
+	reviewer authenticator.Token
+	ttl      time.Duration
+	logger   logrus.FieldLogger
+	// hashKey keys the HMAC of the cache keys, so that no token is kept and
+	// no key can be computed outside this process.
+	hashKey []byte
+	answers *utilcache.Expiring
+	reviews singleflight.Group
+}
+
+type tokenAnswer struct {
+	resp *authenticator.Response
+	ok   bool
+	err  error
+}
+
+func newTokenCache(reviewer authenticator.Token, ttl time.Duration, logger logrus.FieldLogger) *tokenCache {
+	return &tokenCache{
+		reviewer: reviewer,
+		ttl:      ttl,
+		logger:   logger,
+		hashKey:  []byte(rand.Text()),
+		answers:  utilcache.NewExpiring(),
+	}
+}
+
+// AuthenticateToken merges concurrent reviews of one token for the same
+// audiences into one review. The review gets only the audiences from the
+// context of the caller that started it, so a caller that goes away does not
+// fail the others; the reviewer bounds it in time.
+func (c *tokenCache) AuthenticateToken(ctx context.Context, token string) (*authenticator.Response, bool, error) {
+	audiences, limited := authenticator.AudiencesFrom(ctx)
+	key := c.keyOf(token, audiences)
+	if cached, ok := c.answers.Get(key); ok {
+		answer := cached.(tokenAnswer)
+		return answer.resp, answer.ok, nil
+	}
+
+	review := c.reviews.DoChan(key, func() (result any, _ error) {
+		// A review that ended while this one waited to start has the answer.
+		if cached, ok := c.answers.Get(key); ok {
+			return cached, nil
+		}
+		// The review runs outside the request, where a panic would end the
+		// process.
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Errorf("The token review panicked: %v\n%s", r, debug.Stack())
+				result = tokenAnswer{err: errors.Newf("the token review failed unexpectedly: %v", r)}
+			}
+		}()
+		reviewCtx := context.Background()
+		if limited {
+			reviewCtx = authenticator.WithAudiences(reviewCtx, audiences)
+		}
+		resp, ok, err := c.reviewer.AuthenticateToken(reviewCtx, token)
+		answer := tokenAnswer{resp: resp, ok: ok, err: err}
+		if err == nil {
+			c.answers.Set(key, answer, c.ttl)
+		}
+		return answer, nil
+	})
+	select {
+	case result := <-review:
+		answer := result.Val.(tokenAnswer)
+		return answer.resp, answer.ok, answer.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+// keyOf hashes the token and the audiences, each with its length in front,
+// so that no two different inputs give the same bytes to hash.
+func (c *tokenCache) keyOf(token string, audiences authenticator.Audiences) string {
+	input := appendLengthPrefixed(nil, token)
+	input = binary.BigEndian.AppendUint32(input, uint32(len(audiences)))
+	for _, audience := range audiences {
+		input = appendLengthPrefixed(input, audience)
+	}
+	h := hmac.New(sha256.New, c.hashKey)
+	// The Write of a hash never returns an error.
+	_, _ = h.Write(input)
+	return string(h.Sum(nil))
+}
+
+func appendLengthPrefixed(b []byte, s string) []byte {
+	return append(binary.BigEndian.AppendUint32(b, uint32(len(s))), s...)
 }
 
 // tokenReviewer asks the Kubernetes API server who the bearer of a token is.
