@@ -9,11 +9,6 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// maxInputBodyBytes limits the request body that is read into memory to be
-// decoded. The inputs of the API are small; file uploads are streamed by a
-// route that does not decode its body.
-const maxInputBodyBytes = 1 << 20
-
 // HandleFuncWithInput is a handler that receives the request body decoded
 // into the input type of its endpoint. It must not read the body itself: what
 // it is given is what the caller was authorized for.
@@ -66,13 +61,14 @@ func withInput[T any](declared checks, resolve inputChecks[T], h HandleFuncWithI
 	return &inputHandler[T]{declared: declared, resolve: resolve, handler: h}
 }
 
-// bodyNamed is the input callback of a route whose body names one object: it
-// asks for the check on that object. An empty name asks for the permission on
-// every object of the resource.
-func bodyNamed[T any](c check, name func(input *T) string) inputChecks[T] {
-	return func(_ *http.Request, input *T) (checks, error) {
+// withBodyNamed is withInput for a route whose body names one object in
+// field: it declares the check on that object and asks for it on the object
+// name returns. Both come from c, so they cannot differ. An empty name asks
+// for the permission on every object of the resource.
+func withBodyNamed[T any](c check, field string, name func(input *T) string, h HandleFuncWithInput[T]) *inputHandler[T] {
+	return withInput(checks{c.NameFrom("body: " + field)}, func(_ *http.Request, input *T) (checks, error) {
 		return checks{c.Named(name(input))}, nil
-	}
+	}, h)
 }
 
 // forwardedBy puts a forwarder between the checks and the handler. The
@@ -109,14 +105,20 @@ func (i *inputHandler[T]) guard(a *Auth, declaration *routeDeclaration) HandleFu
 			return nil
 		}
 
-		body, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, maxInputBodyBytes))
-		if err != nil {
-			return errors.Wrap(err, "failed to read the request body")
-		}
 		// Decoded the way the handlers did it themselves: the first JSON
-		// value of the body.
+		// value of the body. The body is never read to its end here, so its
+		// size is whatever the handler accepts. For a forwarder, the bytes
+		// the decoder reads are kept, and nothing more.
+		var consumed bytes.Buffer
+		body := &bodyReader{r: req.Body}
+		if i.forward != nil {
+			body.r = io.TeeReader(req.Body, &consumed)
+		}
 		input := new(T)
-		if err := json.NewDecoder(bytes.NewReader(body)).Decode(input); err != nil {
+		if err := json.NewDecoder(body).Decode(input); err != nil {
+			if body.err != nil {
+				return errors.Wrap(body.err, "failed to read the request body")
+			}
 			return errors.Wrap(err, "failed to decode the request body")
 		}
 
@@ -139,9 +141,25 @@ func (i *inputHandler[T]) guard(a *Auth, declaration *routeDeclaration) HandleFu
 			return i.handler(rw, req, input)
 		}
 		if i.forward != nil {
-			req.Body = io.NopCloser(bytes.NewReader(body))
+			// What the decoder read, then what it left: the original body.
+			req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(consumed.Bytes()), req.Body))
 			run = i.forward(run)
 		}
 		return run(rw, req)
 	}
+}
+
+// bodyReader keeps the error of reading the request body, so that a body that
+// cannot be read is told from one that is not valid JSON.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.err = err
+	}
+	return n, err
 }

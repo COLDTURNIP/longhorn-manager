@@ -73,6 +73,8 @@ func NewRouter(s *Server) *mux.Router {
 //     names is returned by a callback (withInput), which gets the decoded
 //     body. The kinds of checks it may return are declared next to it, and
 //     the handler gets the same decoded body instead of reading it again.
+//     A route whose body names one object uses withBodyNamed, which
+//     declares and asks for that check from one value.
 //   - an object the body names may have to belong to the object the URL
 //     names. That condition is declared with onlyIf next to the callback, and
 //     is evaluated once the checks have passed.
@@ -251,7 +253,7 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 		}, s.VolumeActivate))
 	// Expanding a volume in use by Kubernetes resizes its claim, which makes
 	// Kubernetes ask for the expansion of the volume in turn.
-	rt.actionInput("/v1/volumes/{name}", "expand", checks{updateVolume}, withInput(
+	volumeActionInput("expand", checks{updateVolume}, withInput(
 		checks{
 			updatePVC.NamespaceFrom("volume status: namespace of the PVC").NameFrom("volume status: name of the PVC").
 				When("a PVC is bound to the volume"),
@@ -278,13 +280,11 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("updateFreezeFilesystemForSnapshot", checks{updateVolume}, s.VolumeUpdateFreezeFilesystemForSnapshot)
 	// The backups of the volume go to the backup target the body names,
 	// with the credential of that target.
-	volumeActionInput("updateBackupTargetName", checks{updateVolume}, withInput(
-		checks{get("backuptargets").NameFrom("body: backupTargetName")},
-		bodyNamed(get("backuptargets"), func(input *UpdateBackupTargetInput) string { return input.BackupTargetName }),
+	volumeActionInput("updateBackupTargetName", checks{updateVolume}, withBodyNamed(
+		get("backuptargets"), "backupTargetName", func(input *UpdateBackupTargetInput) string { return input.BackupTargetName },
 		s.VolumeUpdateBackupTargetName))
-	volumeActionInput("replicaRemove", checks{updateVolume}, withInput(
-		checks{del("replicas").NameFrom("body: name")},
-		bodyNamed(del("replicas"), func(input *ReplicaRemoveInput) string { return input.Name }),
+	volumeActionInput("replicaRemove", checks{updateVolume}, withBodyNamed(
+		del("replicas"), "name", func(input *ReplicaRemoveInput) string { return input.Name },
 		s.ReplicaRemove).onlyIf(replicaOfURLVolumeRule, replicaOfURLVolume))
 
 	volumeAction("engineUpgrade", checks{updateVolume}, s.EngineUpgrade)
@@ -297,9 +297,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	volumeAction("snapshotGet", checks{getVolume}, forwardToVolumeOwner(s.SnapshotGet))
 	// The snapshot is deleted in the engine of the volume in the URL, so it
 	// is one of that volume.
-	volumeActionInput("snapshotDelete", checks{updateVolume}, withInput(
-		checks{del("snapshots").NameFrom("body: name")},
-		bodyNamed(del("snapshots"), func(input *SnapshotInput) string { return input.Name }),
+	volumeActionInput("snapshotDelete", checks{updateVolume}, withBodyNamed(
+		del("snapshots"), "name", func(input *SnapshotInput) string { return input.Name },
 		s.SnapshotDelete).forwardedBy(forwardToVolumeOwner))
 	volumeAction("snapshotRevert", checks{updateVolume}, forwardToVolumeOwner(s.SnapshotRevert))
 	volumeAction("snapshotBackup", checks{updateVolume, create("backups")}, forwardToVolumeOwner(s.SnapshotBackup))
@@ -309,16 +308,14 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	snapshotCRName := func(input *SnapshotCRInput) string { return input.Name }
 	// Reading a snapshot needs no permission on the volume, only on the
 	// snapshot the body names.
-	volumeActionInput("snapshotCRGet", authenticatedOnly, withInput(
-		checks{get("snapshots").NameFrom("body: name")},
-		bodyNamed(get("snapshots"), snapshotCRName),
+	volumeActionInput("snapshotCRGet", authenticatedOnly, withBodyNamed(
+		get("snapshots"), "name", snapshotCRName,
 		s.SnapshotCRGet).onlyIf(snapshotOfURLVolumeRule, snapshotOfURLVolume))
-	volumeActionInput("snapshotCRDelete", checks{updateVolume}, withInput(
-		checks{del("snapshots").NameFrom("body: name")},
-		bodyNamed(del("snapshots"), snapshotCRName),
+	volumeActionInput("snapshotCRDelete", checks{updateVolume}, withBodyNamed(
+		del("snapshots"), "name", snapshotCRName,
 		s.SnapshotCRDelete).onlyIf(snapshotOfURLVolumeRule, snapshotOfURLVolume))
 
-	rt.actionInput("/v1/volumes/{name}", "pvCreate", checks{updateVolume}, withInput(
+	volumeActionInput("pvCreate", checks{updateVolume}, withInput(
 		checks{
 			createPV,
 			getSecret.NamespaceFrom("body: secretNamespace, or longhorn-system").NameFrom("body: secretName, or longhorn-crypto").
@@ -338,7 +335,7 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 			}
 			return required, nil
 		}, s.PVCreate))
-	rt.actionInput("/v1/volumes/{name}", "pvcCreate", checks{updateVolume}, withInput(
+	volumeActionInput("pvcCreate", checks{updateVolume}, withInput(
 		checks{
 			createPVC.NamespaceFrom("body: namespace"),
 			// The claim reference of the PV is removed to bind the new PVC.
@@ -433,9 +430,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 		return "", nil
 	}
 	backupAction := func(action string, required checks, onBackup check, h HandleFuncWithInput[BackupInput]) {
-		rt.actionInput("/v1/backupvolumes/{backupVolumeName}", action, required, withInput(
-			checks{onBackup.NameFrom("body: name")},
-			bodyNamed(onBackup, func(input *BackupInput) string { return input.Name }),
+		rt.actionInput("/v1/backupvolumes/{backupVolumeName}", action, required, withBodyNamed(
+			onBackup, "name", func(input *BackupInput) string { return input.Name },
 			h).onlyIf(backupOfURLBackupVolumeRule, backupOfURLBackupVolume).forwardedBy(forwardToDefaultEngineImageNode))
 	}
 	backupAction("backupGet", authenticatedOnly, get("backups"), s.BackupGet)
@@ -561,9 +557,8 @@ func newRouter(s *Server) (*mux.Router, *routeRegistry) {
 	rt.handle("GET", "/v1/systembackups/{name}", checks{get("systembackups").NameFromURL("name")}, s.SystemBackupGet)
 	rt.handle("DELETE", "/v1/systembackups/{name}", checks{del("systembackups").NameFromURL("name")}, s.SystemBackupDelete)
 
-	rt.handleInput("POST", "/v1/systemrestores", checks{create("systemrestores")}, withInput(
-		checks{get("systembackups").NameFrom("body: systemBackup")},
-		bodyNamed(get("systembackups"), func(input *SystemRestoreInput) string { return input.SystemBackup }),
+	rt.handleInput("POST", "/v1/systemrestores", checks{create("systemrestores")}, withBodyNamed(
+		get("systembackups"), "systemBackup", func(input *SystemRestoreInput) string { return input.SystemBackup },
 		s.SystemRestoreCreate)).
 		administrationEquivalent("A job with the permissions of Longhorn creates or overwrites what the system backup holds: ClusterRoles, ClusterRoleBindings, CRDs, workloads, PVs, and PVCs.")
 	rt.handle("GET", "/v1/systemrestores", checks{list("systemrestores")}, s.SystemRestoreList)

@@ -941,21 +941,6 @@ func TestAuthPVCCreateBeforeVolumeStatusNamesPV(t *testing.T) {
 	assert.Empty(t, env.kubeClient.Actions(), "the handler must not run")
 }
 
-func TestAuthInputBodyOverLimitIsRefused(t *testing.T) {
-	for _, mode := range []AuthMode{AuthModeDisabled, AuthModeEnforced} {
-		t.Run(string(mode), func(t *testing.T) {
-			env, _ := newPolicyTestEnv(t, mode, allowEverything)
-			route := mountInputTestRoute(env, nil)
-
-			rec := route.do(tokenDedicatedAudience, inputTestBody+strings.Repeat(" ", maxInputBodyBytes))
-
-			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-			assert.Contains(t, rec.Body.String(), "request body too large")
-			assert.Empty(t, route.handled, "the handler must not run")
-		})
-	}
-}
-
 // The handler of an endpoint acts on the input it was given, which is the
 // input that was authorized.
 func TestAuthEndpointActsOnDecodedInput(t *testing.T) {

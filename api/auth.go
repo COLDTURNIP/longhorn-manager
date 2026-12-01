@@ -159,12 +159,10 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 		credential := callerCredentialOf(req)
 		caller, failure := a.authenticate(req)
 		if failure != nil {
-			a.logDecision(route, nil, authCheckAuthentication, failure.verdict, failure.reason)
-			if a.mode == AuthModeEnforced {
-				writeAuthError(rw, failure.status, failure.message)
-				return
+			d := authDecision{route: route, check: authCheckAuthentication, verdict: failure.verdict, reason: failure.reason}
+			if !a.refuse(rw, d, failure.status, failure.message) {
+				next.ServeHTTP(rw, req)
 			}
-			next.ServeHTTP(rw, req)
 			return
 		}
 		ctx := context.WithValue(req.Context(), authUserKey{}, caller)
@@ -440,12 +438,10 @@ func (a *Auth) requireDeclaration(registry *routeRegistry) func(http.Handler) ht
 			}
 
 			caller, _ := UserFromContext(req.Context())
-			a.logDecision(route, caller, authCheckDeclaration, authVerdictDeny, "the route declares no permission")
-			if a.mode == AuthModeEnforced {
-				writeAuthError(rw, http.StatusForbidden, undeclaredRouteMessage)
-				return
+			d := authDecision{route: route, caller: caller, check: authCheckDeclaration, verdict: authVerdictDeny, reason: "the route declares no permission"}
+			if !a.refuse(rw, d, http.StatusForbidden, undeclaredRouteMessage) {
+				next.ServeHTTP(rw, req)
 			}
-			next.ServeHTTP(rw, req)
 		})
 	}
 }
@@ -463,11 +459,7 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 		// requireDeclaration has logged the decision, and refused the request
 		// in enforced mode. Refusing here as well keeps the handler closed
 		// should the router be built without it.
-		if a.mode == AuthModeEnforced {
-			writeAuthError(rw, http.StatusForbidden, undeclaredRouteMessage)
-			return false
-		}
-		return true
+		return !a.stop(rw, http.StatusForbidden, undeclaredRouteMessage)
 	}
 
 	caller, ok := UserFromContext(req.Context())
@@ -475,11 +467,7 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 		// The middleware has logged the failed authentication. In audit mode
 		// the request goes on without an identity, so there is nobody to
 		// authorize.
-		if a.mode == AuthModeEnforced {
-			writeAuthError(rw, http.StatusUnauthorized, "missing bearer token")
-			return false
-		}
-		return true
+		return !a.stop(rw, http.StatusUnauthorized, "missing bearer token")
 	}
 
 	return a.allowed(rw, req, declaration, caller, declaration.required)
@@ -491,15 +479,10 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 // stays the complete list of what the route may ask for. When it returns
 // false without an error, the response has been written.
 func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, resolve func() (checks, error)) (bool, error) {
-	if a.mode == AuthModeDisabled {
-		return true, nil
-	}
-	caller, ok := UserFromContext(req.Context())
+	caller, ok := a.inputCaller(req)
 	if !ok {
-		// Only in audit mode: authorize has refused the request otherwise.
 		return true, nil
 	}
-
 	required, err := resolve()
 	if err == nil {
 		for _, c := range required {
@@ -510,11 +493,8 @@ func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declara
 		}
 	}
 	if err != nil {
-		a.logDecision(declaration.key(), caller, authCheckInput, authVerdictError, err.Error())
-		if a.mode == AuthModeEnforced {
-			return false, err
-		}
-		return true, nil
+		err = a.fail(authDecision{route: declaration.key(), caller: caller, check: authCheckInput}, err)
+		return err == nil, err
 	}
 	return a.allowed(rw, req, declaration, caller, required), nil
 }
@@ -525,33 +505,35 @@ func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declara
 // check has passed. When inputRuleHolds returns false without an error, the
 // response has been written.
 func (a *Auth) inputRuleHolds(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, verify func() (string, error)) (bool, error) {
-	if a.mode == AuthModeDisabled {
-		return true, nil
-	}
-	caller, ok := UserFromContext(req.Context())
+	caller, ok := a.inputCaller(req)
 	if !ok {
-		// Only in audit mode: authorize has refused the request otherwise.
 		return true, nil
 	}
 
-	check := authCheckInputRule + ": " + declaration.inputRule
+	d := authDecision{route: declaration.key(), caller: caller, check: authCheckInputRule + ": " + declaration.inputRule}
 	refusal, err := verify()
 	switch {
 	case err != nil:
-		a.logDecision(declaration.key(), caller, check, authVerdictError, err.Error())
-		if a.mode == AuthModeEnforced {
-			return false, err
-		}
+		err = a.fail(d, err)
+		return err == nil, err
 	case refusal != "":
-		a.logDecision(declaration.key(), caller, check, authVerdictDeny, refusal)
-		if a.mode == AuthModeEnforced {
-			writeAuthError(rw, http.StatusForbidden, refusal)
-			return false, nil
-		}
-	default:
-		a.logDecision(declaration.key(), caller, check, authVerdictAllow, "")
+		d.verdict, d.reason = authVerdictDeny, refusal
+		return !a.refuse(rw, d, http.StatusForbidden, refusal), nil
 	}
+	d.verdict = authVerdictAllow
+	a.logDecision(d)
 	return true, nil
+}
+
+// inputCaller returns the caller whose request input is to be authorized. It
+// returns false when there is nothing to authorize: in disabled mode, and in
+// audit mode for a request without an identity, which authorize has refused
+// in enforced mode.
+func (a *Auth) inputCaller(req *http.Request) (user.Info, bool) {
+	if a.mode == AuthModeDisabled {
+		return nil, false
+	}
+	return UserFromContext(req.Context())
 }
 
 // allowed asks for every check and reports whether the handler may run. When
@@ -564,45 +546,81 @@ func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *r
 		ctx, cancel := context.WithTimeout(req.Context(), a.accessReviewTimeout)
 		decision, reason, err := a.authz.Authorize(ctx, resolved.attributes(caller))
 		cancel()
+		d := authDecision{route: route, caller: caller, check: resolved.String(), verdict: authVerdictAllow}
 		if decision == authorizer.DecisionAllow {
-			a.logDecision(route, caller, resolved.String(), authVerdictAllow, "")
+			a.logDecision(d)
 			continue
 		}
 
 		status := http.StatusForbidden
-		verdict := authVerdictDeny
+		d.verdict, d.reason = authVerdictDeny, reason
 		message := fmt.Sprintf("user %q is not allowed to %v", caller.GetName(), resolved)
 		if err != nil {
 			status = http.StatusServiceUnavailable
-			verdict = authVerdictError
+			d.verdict, d.reason = authVerdictError, err.Error()
 			message = fmt.Sprintf("cannot verify that user %q is allowed to %v: the access review by the Kubernetes API server failed", caller.GetName(), resolved)
-			reason = err.Error()
 		}
-		a.logDecision(route, caller, resolved.String(), verdict, reason)
-		if a.mode == AuthModeEnforced {
-			writeAuthError(rw, status, message)
+		if a.refuse(rw, d, status, message) {
 			return false
 		}
 	}
 	return true
 }
 
-func (a *Auth) logDecision(route string, caller user.Info, check, verdict, reason string) {
+// authDecision is one verdict on a request, as it is logged.
+type authDecision struct {
+	route   string
+	caller  user.Info
+	check   string
+	verdict string
+	reason  string
+}
+
+// refuse logs a verdict against the request and reports whether the request
+// stops there. Only enforced mode stops it, after writing the response; in
+// audit mode the request goes on.
+func (a *Auth) refuse(rw http.ResponseWriter, d authDecision, status int, message string) bool {
+	a.logDecision(d)
+	return a.stop(rw, status, message)
+}
+
+// stop is refuse for a verdict that has been logged already.
+func (a *Auth) stop(rw http.ResponseWriter, status int, message string) bool {
+	if a.mode != AuthModeEnforced {
+		return false
+	}
+	writeAuthError(rw, status, message)
+	return true
+}
+
+// fail logs a verdict that could not be reached because of err, and returns
+// err when the request stops there: only in enforced mode, where the caller
+// of the handler writes the error. In audit mode it returns nil.
+func (a *Auth) fail(d authDecision, err error) error {
+	d.verdict, d.reason = authVerdictError, err.Error()
+	a.logDecision(d)
+	if a.mode != AuthModeEnforced {
+		return nil
+	}
+	return err
+}
+
+func (a *Auth) logDecision(d authDecision) {
 	fields := logrus.Fields{
 		"mode":    string(a.mode),
-		"route":   route,
-		"check":   check,
-		"verdict": verdict,
+		"route":   d.route,
+		"check":   d.check,
+		"verdict": d.verdict,
 	}
-	if caller != nil {
-		fields["caller"] = caller.GetName()
+	if d.caller != nil {
+		fields["caller"] = d.caller.GetName()
 	}
-	if reason != "" {
-		fields["reason"] = reason
+	if d.reason != "" {
+		fields["reason"] = d.reason
 	}
 	// Allows are logged at Debug: every request of a polling client is one.
 	entry := a.logger.WithFields(fields)
-	if verdict == authVerdictAllow {
+	if d.verdict == authVerdictAllow {
 		entry.Debug("API access decision")
 		return
 	}
