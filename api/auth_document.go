@@ -125,6 +125,7 @@ func (g *routeRegistry) permissionDocument() string {
 	for _, role := range shippedRoles {
 		fmt.Fprintf(&b, "\n### %v\n\n%v\n```yaml\n%v```\n", role.name, role.notes, role.documentRules())
 	}
+	b.WriteString("\n### Longhorn UI\n\n" + permissionDocumentUI)
 
 	b.WriteString("\n## Administration-equivalent endpoints\n\n" + permissionDocumentAdministration)
 	b.WriteString("\n| Endpoint | Why |\n| --- | --- |\n")
@@ -252,6 +253,14 @@ only to identities you would also make cluster administrators.
   ClusterRoleBinding, or bindings in the namespaces concerned.
 - A ClusterRoleBinding to this role also lets its holder read every Secret
   and create or update every PVC of the cluster through the Kubernetes API.
+`
+
+const permissionDocumentUI = `In ` + "`audit`" + ` and ` + "`enforced`" + ` mode the chart binds the ServiceAccount of the
+Longhorn UI to ` + "`longhorn-edit`" + ` with a ClusterRoleBinding, so that the UI can call
+every endpoint. The binding is administration-equivalent and includes reading
+every Secret of the cluster. The UI has no identity per user: everyone who can
+reach the UI acts with this role. In ` + "`disabled`" + ` mode the chart binds nothing to
+the UI.
 `
 
 const permissionDocumentAdministration = `The permissions of these endpoints give their holder the means to take over

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 
 	lhgroup "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn"
 )
@@ -15,9 +17,9 @@ type roleRule struct {
 }
 
 // shippedRole is a ClusterRole the Longhorn chart installs to grant access to
-// the REST API. The chart carries a copy of the rules, which the permission
-// document prints; the rules here are the ones the tests hold against the
-// route declarations.
+// the REST API. The rules here are the ones the tests hold against the route
+// declarations; the permission document prints them, api/roles.yaml holds
+// them as manifests, and the chart carries a copy.
 type shippedRole struct {
 	name  string
 	rules []roleRule
@@ -92,3 +94,27 @@ var longhornEditRole = shippedRole{name: "longhorn-edit", notes: longhornEditNot
 
 // shippedRoles are the roles of the permission document, in its order.
 var shippedRoles = []shippedRole{longhornViewRole, longhornEditRole}
+
+// shippedRolesManifestHeader opens the generated manifest of the shipped
+// roles.
+const shippedRolesManifestHeader = `# The ClusterRoles of the Longhorn REST API, generated from shippedRoles in
+# api/auth_roles.go. Do not edit. The chart of longhorn/longhorn carries a copy
+# of these rules (chart/templates/clusterrole.yaml); keep it identical.
+# Regenerate: UPDATE_API_PERMISSIONS=1 go test ./api -run TestAuthShippedRolesManifestIsUpToDate
+`
+
+// shippedRolesManifest renders the shipped roles as ClusterRole manifests:
+// the names and the rules, nothing the chart adds such as labels. The
+// manifest in the repository is this text, and a test fails when the two
+// differ.
+func shippedRolesManifest() string {
+	var b strings.Builder
+	b.WriteString(shippedRolesManifestHeader)
+	for i, role := range shippedRoles {
+		if i > 0 {
+			b.WriteString("---\n")
+		}
+		fmt.Fprintf(&b, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: %v\n%v", role.name, role.documentRules())
+	}
+	return b.String()
+}

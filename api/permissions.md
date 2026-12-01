@@ -143,6 +143,15 @@ rules:
   verbs: ["create", "update"]
 ```
 
+### Longhorn UI
+
+In `audit` and `enforced` mode the chart binds the ServiceAccount of the
+Longhorn UI to `longhorn-edit` with a ClusterRoleBinding, so that the UI can call
+every endpoint. The binding is administration-equivalent and includes reading
+every Secret of the cluster. The UI has no identity per user: everyone who can
+reach the UI acts with this role. In `disabled` mode the chart binds nothing to
+the UI.
+
 ## Administration-equivalent endpoints
 
 The permissions of these endpoints give their holder the means to take over
