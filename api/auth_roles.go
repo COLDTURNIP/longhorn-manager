@@ -18,8 +18,8 @@ type roleRule struct {
 
 // shippedRole is a ClusterRole the Longhorn chart installs to grant access to
 // the REST API. The rules here are the ones the tests hold against the route
-// declarations; the permission document prints them, api/roles.yaml holds
-// them as manifests, and the chart carries a copy.
+// declarations; the permission document prints them, and k8s/rest-api-roles.yaml
+// holds them as the chart template that longhorn/longhorn copies.
 type shippedRole struct {
 	name  string
 	rules []roleRule
@@ -95,26 +95,44 @@ var longhornEditRole = shippedRole{name: "longhorn-edit", notes: longhornEditNot
 // shippedRoles are the roles of the permission document, in its order.
 var shippedRoles = []shippedRole{longhornViewRole, longhornEditRole}
 
-// shippedRolesManifestHeader opens the generated manifest of the shipped
-// roles.
-const shippedRolesManifestHeader = `# The ClusterRoles of the Longhorn REST API, generated from shippedRoles in
-# api/auth_roles.go. Do not edit. The chart of longhorn/longhorn carries a copy
-# of these rules (chart/templates/clusterrole.yaml); keep it identical.
-# Regenerate: UPDATE_API_PERMISSIONS=1 go test ./api -run TestAuthShippedRolesManifestIsUpToDate
+// shippedRolesChartTemplateHeader opens the generated chart template of the
+// shipped roles.
+const shippedRolesChartTemplateHeader = `# The ClusterRoles of the Longhorn REST API. Generated from shippedRoles in
+# api/auth_roles.go of longhorn/longhorn-manager. Do not edit.
+# Regenerate: UPDATE_API_PERMISSIONS=1 go test ./api -run TestAuthShippedRolesChartTemplateIsUpToDate
+# The workflow create-crd-update-pr-in-longhorn-repo.yml of
+# longhorn/longhorn-manager copies this file into chart/templates/ of
+# longhorn/longhorn. It is a Helm template, and kubectl apply cannot use it.
+#
+# The roles grant access to the Longhorn REST API when
+# longhornManager.apiAuthMode is "audit" or "enforced". Nothing is bound to
+# them here, and they are not aggregated into the built-in view, edit, or
+# admin roles. api/permissions.md of longhorn/longhorn-manager tells what each
+# endpoint asks of its caller.
+#
 `
 
-// shippedRolesManifest renders the shipped roles as ClusterRole manifests:
-// the names and the rules, nothing the chart adds such as labels. The
-// manifest in the repository is this text, and a test fails when the two
-// differ.
-func shippedRolesManifest() string {
+// chartLabelsLine gives a role of the chart template the labels of the
+// chart, as k8s/crds.yaml gives them to a CRD. It is the only Helm action in
+// the template.
+const chartLabelsLine = `  labels: {{- include "longhorn.labels" . | nindent 4 }}`
+
+// shippedRolesChartTemplate renders the shipped roles as a template of the
+// Longhorn chart. The template in the repository is this text, and a test
+// fails when the two differ.
+func shippedRolesChartTemplate() string {
 	var b strings.Builder
-	b.WriteString(shippedRolesManifestHeader)
+	b.WriteString(shippedRolesChartTemplateHeader)
 	for i, role := range shippedRoles {
 		if i > 0 {
 			b.WriteString("---\n")
 		}
-		fmt.Fprintf(&b, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: %v\n%v", role.name, role.documentRules())
+		fmt.Fprintf(&b, "# %v\n#\n", role.name)
+		for line := range strings.Lines(strings.TrimSpace(role.notes)) {
+			b.WriteString(strings.TrimRight("# "+strings.TrimRight(line, "\n"), " ") + "\n")
+		}
+		fmt.Fprintf(&b, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: %v\n%v\n%v",
+			role.name, chartLabelsLine, role.documentRules())
 	}
 	return b.String()
 }
