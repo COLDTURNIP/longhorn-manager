@@ -498,43 +498,6 @@ func TestAuthReadOnlyCallerReadsEverythingAndWritesNothing(t *testing.T) {
 	}
 }
 
-func TestAuthLogsAllowsAtDebugAndRefusalsAtInfo(t *testing.T) {
-	levels := func(env *authTestEnv) map[string]logrus.Level {
-		levels := map[string]logrus.Level{}
-		for _, entry := range env.logs.AllEntries() {
-			if verdict, ok := entry.Data["verdict"]; ok {
-				levels[verdict.(string)] = entry.Level
-			}
-		}
-		return levels
-	}
-
-	t.Run("levels", func(t *testing.T) {
-		env := newAuthTestEnv(t, AuthModeEnforced, "get")
-		env.do("GET", nodeItemPath, tokenDedicatedAudience, "")
-		env.do("PUT", nodeItemPath, tokenDedicatedAudience, disableSchedulingBody)
-		env.do("PUT", nodeItemPath, "", disableSchedulingBody)
-		assert.Equal(t, map[string]logrus.Level{
-			authVerdictAllow: logrus.DebugLevel,
-			authVerdictDeny:  logrus.InfoLevel,
-		}, levels(env))
-
-		env = newAuthTestEnv(t, AuthModeEnforced, "get")
-		env.authz.err = &kubeUnavailableError{}
-		env.do("GET", nodeItemPath, tokenDedicatedAudience, "")
-		assert.Equal(t, map[string]logrus.Level{authVerdictError: logrus.InfoLevel}, levels(env))
-	})
-
-	t.Run("an allowed request is silent at the default log level", func(t *testing.T) {
-		env := newAuthTestEnv(t, AuthModeEnforced, "get")
-		env.server.auth.logger.(*logrus.Logger).SetLevel(logrus.InfoLevel)
-
-		require.Equal(t, http.StatusOK, env.do("GET", nodeItemPath, tokenDedicatedAudience, "").Code)
-
-		assert.Empty(t, env.decisionLogs())
-	})
-}
-
 func TestAuthErrorResponseIsAnAPIError(t *testing.T) {
 	env := newAuthTestEnv(t, AuthModeEnforced)
 

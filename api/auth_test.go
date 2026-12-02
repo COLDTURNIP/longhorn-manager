@@ -502,11 +502,15 @@ func TestAuthLogsOneLinePerDecision(t *testing.T) {
 		{
 			"mode": "enforced", "route": "GET /v1/nodes/{name}", "caller": "alice",
 			"check": `get nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "allow",
+			"groups": "system:authenticated", "method": "GET", "path": nodeItemPath, "peer": "192.0.2.1:1234",
+			"record": "first-seen",
 		},
 		{
 			"mode": "enforced", "route": "PUT /v1/nodes/{name}", "caller": "alice",
 			"check": `update nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "deny",
 			"reason": "no RBAC rule matched",
+			"groups": "system:authenticated", "method": "PUT", "path": nodeItemPath, "peer": "192.0.2.1:1234",
+			"record": "first-seen",
 		},
 	}, decisions)
 }

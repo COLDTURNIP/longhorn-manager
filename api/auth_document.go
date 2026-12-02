@@ -188,9 +188,26 @@ and describes the two ClusterRoles Longhorn installs to grant it.
   mode. They are not in the table.
 - A request that longhorn-manager forwards to the manager of another node
   carries the token of the caller and is checked again there.
-- Every decision is logged with the mode, the route, the caller, the check,
-  and the verdict: refusals and failed reviews at Info, allows at Debug. The
-  Longhorn setting ` + "`log-level`" + ` decides what is printed.
+- Decisions are logged in ` + "`audit`" + ` and ` + "`enforced`" + ` mode, allows and refusals
+  alike. The kind of a decision is the caller, the route, the check, the
+  verdict, and the reason; for a request without an authenticated caller,
+  also the host of the client address. The first decision of each kind is
+  logged at Info as ` + "`" + decisionMessage + "`" + ` with ` + "`record=" + decisionRecordFirstSeen + "`" + `. It tells
+  where the request came from: the caller and its groups, the client
+  address (` + "`peer`" + `), the ` + "`X-Forwarded-For`" + ` header, the user agent, and the node of
+  the longhorn-manager that forwarded the request (` + "`forwardedBy`" + `). It tells what
+  the request asked for: the method, the path with the action, the route,
+  and the check. The client can set the user agent, ` + "`X-Forwarded-For`" + `,
+  and ` + "`forwardedBy`" + ` to any value. Each value from the request is cut to at
+  most ` + decisionMaxLengthText + ` bytes. No token or other credential is logged.
+- Later decisions of the same kind are logged at Debug with
+  ` + "`record=" + decisionRecordRepeat + "`" + `. Every ` + decisionRecordWindowText + `, one line ` + "`" + decisionSummaryMessage + "`" + ` per kind
+  that came again gives the count, the time of the first and the last
+  repeat, and the fields of the last repeat. A kind that does not come for a
+  whole window is first seen again when it comes back. At most
+  ` + decisionRecordCapacityText + ` kinds are kept; the kind seen least recently is dropped first,
+  after its summary. The summaries are also logged when longhorn-manager
+  stops. The Longhorn setting ` + "`log-level`" + ` decides what is printed.
 
 ## Reading the endpoint table
 

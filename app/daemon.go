@@ -401,6 +401,9 @@ func startManager(cmd *cli.Command) error {
 	router := http.Handler(api.NewRouter(server))
 	router = util.FilteredLoggingHandler(os.Stdout, router)
 	router = handlers.ProxyHeaders(router)
+	// Outside of ProxyHeaders, which replaces the remote address of a request
+	// with the X-Forwarded-For value the client sends.
+	router = api.WithPeerAddress(router)
 
 	listen := types.GetAPIServerAddressFromIP(currentIP)
 	logger.Infof("Listening on %s", listen)
@@ -420,7 +423,10 @@ func startManager(cmd *cli.Command) error {
 		}
 	}()
 
+	go apiAuth.RunDecisionSummaries(ctx)
+
 	<-ctx.Done()
+	apiAuth.FlushDecisionSummaries()
 	return nil
 }
 

@@ -86,6 +86,7 @@ type Auth struct {
 	authn     authenticator.Request
 	authz     authorizer.UnconditionalAuthorizer
 	logger    logrus.FieldLogger
+	records   *decisionRecorder
 
 	// accessReviewTimeout bounds one permission check, retries included.
 	accessReviewTimeout time.Duration
@@ -101,6 +102,7 @@ func NewAuth(mode AuthMode, namespace string, authn authenticator.Request, authz
 		authn:     authn,
 		authz:     authz,
 		logger:    logger,
+		records:   newDecisionRecorder(logger),
 
 		accessReviewTimeout: authReviewTimeout,
 	}
@@ -159,7 +161,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 		credential := callerCredentialOf(req)
 		caller, failure := a.authenticate(req)
 		if failure != nil {
-			d := authDecision{route: route, check: authCheckAuthentication, verdict: failure.verdict, reason: failure.reason}
+			d := authDecision{req: req, route: route, check: authCheckAuthentication, verdict: failure.verdict, reason: failure.reason}
 			if !a.refuse(rw, d, failure.status, failure.message) {
 				next.ServeHTTP(rw, req)
 			}
@@ -438,7 +440,7 @@ func (a *Auth) requireDeclaration(registry *routeRegistry) func(http.Handler) ht
 			}
 
 			caller, _ := UserFromContext(req.Context())
-			d := authDecision{route: route, caller: caller, check: authCheckDeclaration, verdict: authVerdictDeny, reason: "the route declares no permission"}
+			d := authDecision{req: req, route: route, caller: caller, check: authCheckDeclaration, verdict: authVerdictDeny, reason: "the route declares no permission"}
 			if !a.refuse(rw, d, http.StatusForbidden, undeclaredRouteMessage) {
 				next.ServeHTTP(rw, req)
 			}
@@ -493,7 +495,7 @@ func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declara
 		}
 	}
 	if err != nil {
-		err = a.fail(authDecision{route: declaration.key(), caller: caller, check: authCheckInput}, err)
+		err = a.fail(authDecision{req: req, route: declaration.key(), caller: caller, check: authCheckInput}, err)
 		return err == nil, err
 	}
 	return a.allowed(rw, req, declaration, caller, required), nil
@@ -510,7 +512,7 @@ func (a *Auth) inputRuleHolds(rw http.ResponseWriter, req *http.Request, declara
 		return true, nil
 	}
 
-	d := authDecision{route: declaration.key(), caller: caller, check: authCheckInputRule + ": " + declaration.inputRule}
+	d := authDecision{req: req, route: declaration.key(), caller: caller, check: authCheckInputRule + ": " + declaration.inputRule}
 	refusal, err := verify()
 	switch {
 	case err != nil:
@@ -546,7 +548,7 @@ func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *r
 		ctx, cancel := context.WithTimeout(req.Context(), a.accessReviewTimeout)
 		decision, reason, err := a.authz.Authorize(ctx, resolved.attributes(caller))
 		cancel()
-		d := authDecision{route: route, caller: caller, check: resolved.String(), verdict: authVerdictAllow}
+		d := authDecision{req: req, route: route, caller: caller, check: resolved.String(), verdict: authVerdictAllow}
 		if decision == authorizer.DecisionAllow {
 			a.logDecision(d)
 			continue
@@ -569,6 +571,7 @@ func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *r
 
 // authDecision is one verdict on a request, as it is logged.
 type authDecision struct {
+	req     *http.Request
 	route   string
 	caller  user.Info
 	check   string
@@ -605,26 +608,24 @@ func (a *Auth) fail(d authDecision, err error) error {
 	return err
 }
 
+// logDecision records the verdict: see decisionRecorder.
 func (a *Auth) logDecision(d authDecision) {
-	fields := logrus.Fields{
-		"mode":    string(a.mode),
-		"route":   d.route,
-		"check":   d.check,
-		"verdict": d.verdict,
-	}
-	if d.caller != nil {
-		fields["caller"] = d.caller.GetName()
-	}
-	if d.reason != "" {
-		fields["reason"] = d.reason
-	}
-	// Allows are logged at Debug: every request of a polling client is one.
-	entry := a.logger.WithFields(fields)
-	if d.verdict == authVerdictAllow {
-		entry.Debug("API access decision")
+	a.records.record(a.mode, d)
+}
+
+// RunDecisionSummaries logs a summary of the repeated decisions once per
+// window until ctx is done. It does nothing in AuthModeDisabled.
+func (a *Auth) RunDecisionSummaries(ctx context.Context) {
+	if a.mode == AuthModeDisabled {
 		return
 	}
-	entry.Info("API access decision")
+	a.records.run(ctx)
+}
+
+// FlushDecisionSummaries logs the summary of every decision repeated since
+// the last summary. Call it when the server stops.
+func (a *Auth) FlushDecisionSummaries() {
+	a.records.flush(decisionFlushShutdown)
 }
 
 // routeOf identifies the matched route by the key its declaration is
