@@ -149,9 +149,9 @@ func (f *Fwd) HandleProxyRequestByNodeID(parameters map[string]string, req *http
 		h.Del("X-Forwarded-Host")
 	}
 	req.Header = h
-	forwardCallerCredential(req)
-	// For the decision records of the target node only.
-	req.Header.Set(headerForwardedBy, f.locator.GetCurrentNodeID())
+	if err := prepareManagerForward(req, f.locator.GetCurrentNodeID()); err != nil {
+		return false, err
+	}
 	logrus.Infof("Forwarding request to %v", targetAddress)
 
 	return true, nil

@@ -405,7 +405,7 @@ func TestAuthInputForwardedRequestCarriesOriginalBody(t *testing.T) {
 			received := peer.received()
 			require.Len(t, received, 1)
 			assert.Equal(t, inputTestRawBody, received[0].body)
-			assert.Equal(t, "Bearer "+tokenDedicatedAudience, received[0].header.Get("Authorization"))
+			assert.Equal(t, forwardedCredential(mode, tokenDedicatedAudience), received[0].header.Get("Authorization"))
 			assert.Empty(t, route.handled, "the manager that forwards does not run the handler")
 			if mode != AuthModeDisabled {
 				assert.Equal(t, []string{"update volumes vol-1", "get secrets credentials"}, authz.questions(),
@@ -1007,7 +1007,7 @@ func TestAuthBackupTargetUpdateIsForwardedWithOriginalBody(t *testing.T) {
 		received := peer.received()
 		require.Len(t, received, 1)
 		assert.Equal(t, body, received[0].body)
-		assert.Equal(t, "Bearer "+tokenDedicatedAudience, received[0].header.Get("Authorization"))
+		assert.Equal(t, forwardedCredential(AuthModeEnforced, tokenDedicatedAudience), received[0].header.Get("Authorization"))
 	})
 	t.Run("without the permission on the Secret", func(t *testing.T) {
 		peer := newRecordingUpstream(t)

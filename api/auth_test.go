@@ -43,47 +43,85 @@ const (
 	tokenDefaultAudience   = "default-audience-token"
 	tokenForeignAudience   = "foreign-audience-token"
 	tokenAPIServerDown     = "api-server-down-token"
+	// tokenManager is the projected token of longhorn-manager, for the
+	// dedicated audience.
+	tokenManager = "manager-token"
+)
+
+// authTestManagerServiceAccount is the ServiceAccount longhorn-manager runs as
+// in the tests, and authTestManagerUser the user its token authenticates as.
+const (
+	authTestManagerServiceAccount = "longhorn-service-account"
+	authTestManagerUser           = "system:serviceaccount:" + authTestNamespace + ":" + authTestManagerServiceAccount
 )
 
 // fakeAuthenticator stands in for the Kubernetes API server's TokenReview. Like
 // the real one, it only accepts a token for the audiences the request asks
 // for, and removes the Authorization header once the token is accepted.
 type fakeAuthenticator struct {
+	// managerNodes, when set, are the nodes in the token of longhorn-manager,
+	// as a projected token bound to a pod carries them.
+	managerNodes []string
+	// users are more tokens for the dedicated audience, and their users.
+	users map[string]*user.DefaultInfo
+
 	mu    sync.Mutex
 	calls int
+	// tokens are the tokens reviewed, in order.
+	tokens []string
 }
 
 func (f *fakeAuthenticator) AuthenticateRequest(req *http.Request) (*authenticator.Response, bool, error) {
+	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	f.mu.Lock()
 	f.calls++
+	if ok {
+		f.tokens = append(f.tokens, token)
+	}
 	f.mu.Unlock()
-
-	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" {
 		return nil, false, nil
 	}
 	requested, limited := authenticator.AudiencesFrom(req.Context())
 
 	accepted := false
+	caller := &user.DefaultInfo{Name: "alice", Groups: []string{"system:authenticated"}}
 	switch token {
+	case tokenManager:
+		accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
+		caller = &user.DefaultInfo{Name: authTestManagerUser, Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+		if len(f.managerNodes) > 0 {
+			caller.Extra = map[string][]string{tokenExtraNodeName: f.managerNodes}
+		}
 	case tokenDedicatedAudience:
 		accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
 	case tokenDefaultAudience:
 		accepted = !limited
 	case tokenAPIServerDown:
 		return nil, false, &kubeUnavailableError{}
+	default:
+		if other, ok := f.users[token]; ok {
+			accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
+			caller = other
+		}
 	}
 	if !accepted {
 		return nil, false, errors.New("invalid bearer token")
 	}
 	req.Header.Del("Authorization")
-	return &authenticator.Response{User: &user.DefaultInfo{Name: "alice", Groups: []string{"system:authenticated"}}}, true, nil
+	return &authenticator.Response{User: caller}, true, nil
 }
 
 func (f *fakeAuthenticator) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func (f *fakeAuthenticator) reviewedTokens() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tokens)
 }
 
 // kubeUnavailableError mimics what client-go returns when the API server
@@ -503,14 +541,14 @@ func TestAuthLogsOneLinePerDecision(t *testing.T) {
 			"mode": "enforced", "route": "GET /v1/nodes/{name}", "caller": "alice",
 			"check": `get nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "allow",
 			"groups": "system:authenticated", "method": "GET", "path": nodeItemPath, "peer": "192.0.2.1:1234",
-			"record": "first-seen",
+			"record": "first-seen", "role": "entry",
 		},
 		{
 			"mode": "enforced", "route": "PUT /v1/nodes/{name}", "caller": "alice",
 			"check": `update nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "deny",
 			"reason": "no RBAC rule matched",
 			"groups": "system:authenticated", "method": "PUT", "path": nodeItemPath, "peer": "192.0.2.1:1234",
-			"record": "first-seen",
+			"record": "first-seen", "role": "entry",
 		},
 	}, decisions)
 }

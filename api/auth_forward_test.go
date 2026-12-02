@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -130,21 +132,45 @@ func (u *recordingUpstream) received() []recordedRequest {
 
 // newForwardTestEnv builds the real router of one manager. Its forwarder
 // finds the managers of other nodes at the given addresses, and its caller
-// holds the given "<verb> <resource>" permissions.
+// holds the given "<verb> <resource>" permissions. The manager forwards with
+// delegation, as longhorn-manager does: its token is tokenManager.
 func newForwardTestEnv(t *testing.T, mode AuthMode, nodeAddresses map[string]string, permissions ...string) (*authTestEnv, *fakeNodeLocator, *permissionAuthorizer) {
 	t.Helper()
 
 	locator := &fakeNodeLocator{addresses: nodeAddresses}
 	authz := &permissionAuthorizer{allowed: permissions}
 	env := &authTestEnv{authn: &fakeAuthenticator{}, locator: locator}
+	tokenFile := writeManagerToken(t, tokenManager)
 	env.build(t, func(logger logrus.FieldLogger) *Auth {
-		return NewAuth(mode, authTestNamespace, env.authn, authz, logger)
+		auth := NewAuth(mode, authTestNamespace, env.authn, authz, logger)
+		auth.DelegateForwarding(authTestManagerServiceAccount, tokenFile)
+		return auth
 	})
 	return env, locator, authz
 }
 
+// writeManagerToken writes the token file of longhorn-manager and returns its
+// path.
+func writeManagerToken(t *testing.T, token string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, []byte(token), 0o600))
+	return path
+}
+
+// forwardedCredential is the credential a manager in mode forwards a request
+// of a caller who sent callerToken with.
+func forwardedCredential(mode AuthMode, callerToken string) string {
+	if mode == AuthModeDisabled {
+		return "Bearer " + callerToken
+	}
+	return "Bearer " + tokenManager
+}
+
+// In disabled mode a request is forwarded as it came. In the other modes it
+// carries the token of longhorn-manager instead: see auth_delegation_test.go.
 func TestForwardToManagerCarriesCallerToken(t *testing.T) {
-	for _, mode := range []AuthMode{AuthModeDisabled, AuthModeAudit, AuthModeEnforced} {
+	for _, mode := range []AuthMode{AuthModeDisabled} {
 		t.Run(string(mode), func(t *testing.T) {
 			peer := newRecordingUpstream(t)
 			env, _, _ := newForwardTestEnv(t, mode, map[string]string{forwardTestPeerNode: peer.address()}, "get supportbundles")
@@ -156,57 +182,6 @@ func TestForwardToManagerCarriesCallerToken(t *testing.T) {
 			require.Len(t, received, 1)
 			assert.Equal(t, supportBundleOnPeerPath, received[0].path)
 			assert.Equal(t, "Bearer "+tokenDedicatedAudience, received[0].header.Get("Authorization"))
-		})
-	}
-}
-
-// In audit mode a request the authenticator rejects is still served, so it is
-// forwarded with whatever credential it came with.
-func TestForwardToManagerInAuditModeKeepsRejectedCredential(t *testing.T) {
-	peer := newRecordingUpstream(t)
-	env, _, _ := newForwardTestEnv(t, AuthModeAudit, map[string]string{forwardTestPeerNode: peer.address()})
-
-	rec := env.do("GET", supportBundleOnPeerPath, tokenForeignAudience, "")
-
-	assert.Equal(t, http.StatusNoContent, rec.Code)
-	received := peer.received()
-	require.Len(t, received, 1)
-	assert.Equal(t, "Bearer "+tokenForeignAudience, received[0].header.Get("Authorization"))
-}
-
-func TestForwardedRequestIsAuthenticatedAndAuthorizedAgainByTargetManager(t *testing.T) {
-	testCases := []struct {
-		name              string
-		targetPermissions []string
-		expectForbidden   bool
-	}{
-		{name: "target manager allows", targetPermissions: []string{"get supportbundles"}},
-		{name: "target manager denies", expectForbidden: true},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// The target manager owns the node, so it serves the request itself.
-			targetServer := httptest.NewUnstartedServer(nil)
-			t.Cleanup(targetServer.Close)
-			addresses := map[string]string{forwardTestPeerNode: targetServer.Listener.Addr().String()}
-
-			target, _, targetAuthz := newForwardTestEnv(t, AuthModeEnforced, addresses, tc.targetPermissions...)
-			targetServer.Config.Handler = target.router
-			targetServer.Start()
-
-			first, _, firstAuthz := newForwardTestEnv(t, AuthModeEnforced, addresses, "get supportbundles")
-
-			rec := first.do("GET", supportBundleOnPeerPath, tokenDedicatedAudience, "")
-
-			assert.Equal(t, []string{"get supportbundles bundle-1"}, firstAuthz.questions())
-			assert.Equal(t, 1, target.authn.callCount(), "the target manager reviews the token itself")
-			assert.Equal(t, []string{"get supportbundles bundle-1"}, targetAuthz.questions(), "the target manager checks the permission itself")
-			if tc.expectForbidden {
-				assert.Equal(t, http.StatusForbidden, rec.Code)
-				assert.Contains(t, rec.Body.String(), `user \"alice\" is not allowed to get supportbundles.longhorn.io \"bundle-1\"`)
-			} else {
-				assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, rec.Code)
-			}
 		})
 	}
 }

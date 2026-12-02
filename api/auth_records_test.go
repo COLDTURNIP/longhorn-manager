@@ -433,7 +433,10 @@ func TestDecisionRecordForwardedRequestNamesTheForwardingNode(t *testing.T) {
 	require.Len(t, records, 1)
 	assert.Equal(t, authTestNode, records[0].Data["forwardedBy"])
 	assert.Equal(t, "alice", records[0].Data["caller"])
-	assert.True(t, strings.HasPrefix(records[0].Data["peer"].(string), "127.0.0.1:"), records[0].Data["peer"])
+	// With delegation, the peer is the client of the manager that forwarded
+	// the request, and that manager is the forwarder peer.
+	assert.Equal(t, "192.0.2.1:1234", records[0].Data["peer"])
+	assert.True(t, strings.HasPrefix(records[0].Data["forwarderPeer"].(string), "127.0.0.1:"), records[0].Data["forwarderPeer"])
 
 	for _, entry := range first.logs.AllEntries() {
 		assert.Nil(t, entry.Data["forwardedBy"], "the request came from the client")

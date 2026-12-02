@@ -789,7 +789,7 @@ func TestAuthForwardedActionsWithInputChecksCarryOriginalBody(t *testing.T) {
 			received := peer.received()
 			require.Len(t, received, 1)
 			assert.Equal(t, body, received[0].body)
-			assert.Equal(t, "Bearer "+tokenDedicatedAudience, received[0].header.Get("Authorization"))
+			assert.Equal(t, forwardedCredential(AuthModeEnforced, tokenDedicatedAudience), received[0].header.Get("Authorization"))
 		})
 		t.Run(tc.name+", without the last permission", func(t *testing.T) {
 			peer := newRecordingUpstream(t)

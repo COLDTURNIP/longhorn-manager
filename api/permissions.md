@@ -32,7 +32,31 @@ and describes the two ClusterRoles Longhorn installs to grant it.
 - `GET /`, `GET /v1`, and `GET /metrics` are open: they need no token in any
   mode. They are not in the table.
 - A request that longhorn-manager forwards to the manager of another node
-  carries the token of the caller and is checked again there.
+  is checked where it arrives (the entry), before the other node is looked
+  up. In `disabled` mode it is forwarded as it came. In the other modes the
+  entry forwards it with delegation: the request carries the token of
+  longhorn-manager for the audience `longhorn-manager` (the projected volume
+  `/var/run/secrets/longhorn.io/api/token`, read for every request) instead of the
+  token of the caller, and the header `X-Longhorn-Delegation` with the verdict of the
+  entry (`allow`, `deny`, or `error` with the refused check), its node and
+  mode, the caller and its groups, and the source of the request. In
+  `enforced` mode a refused request is not forwarded. Without the token file the
+  request fails with `500` naming the file; it is never forwarded with the token
+  of the caller.
+- The manager that serves a forwarded request (the handler) trusts the
+  delegation only from the ServiceAccount of longhorn-manager (`--service-account`).
+  It then asks for no permission itself and applies its own mode to the
+  verdict: `allow` is served; `deny` is served in `audit` mode and refused with `403`
+  (`401` for a failed authentication) in `enforced` mode; `error` is served in `audit`
+  mode and refused with `503` in `enforced` mode. When the token names the node of
+  its pod, that node must be the node in the delegation. A holder of that
+  ServiceAccount can already do more through the Kubernetes API than
+  `longhorn-edit` allows here. The network between the nodes must be trusted, as
+  the API port has no TLS. From any other caller, the delegation headers
+  (every header whose name starts with `X-Longhorn-Delegation`) are dropped, the
+  request is checked as any other, and the attempt is logged as check
+  `delegation` with verdict `untrusted` and the names of the headers
+  (`delegationHeaders`).
 - Decisions are logged in `audit` and `enforced` mode, allows and refusals
   alike. The kind of a decision is the caller, the route, the check, the
   verdict, and the reason; for a request without an authenticated caller,
@@ -42,9 +66,19 @@ and describes the two ClusterRoles Longhorn installs to grant it.
   address (`peer`), the `X-Forwarded-For` header, the user agent, and the node of
   the longhorn-manager that forwarded the request (`forwardedBy`). It tells what
   the request asked for: the method, the path with the action, the route,
-  and the check. The client can set the user agent, `X-Forwarded-For`,
-  and `forwardedBy` to any value. Each value from the request is cut to at
-  most 512 bytes. No token or other credential is logged.
+  and the check. The client can set the user agent and `X-Forwarded-For` to
+  any value. `forwardedBy` comes only from a trusted delegation. Each value from
+  the request is cut to at most 512 bytes. No token or other credential
+  is logged.
+- The field `role` is `entry` on the manager the client reached, which decides
+  before it knows whether it forwards the request (the log line "Forwarding
+  request to" tells that it did), and `handler` on the manager that serves a
+  delegated request. A forwarded request therefore has two records, one on
+  each manager. The record of the handler has the check `delegation`, the
+  verdict of the entry, and the caller and source the entry saw; it adds
+  the address of the forwarding manager (`forwarderPeer`), its node
+  (`forwardedBy`), whether the token proves that node (`forwardedByVerified`),
+  and the mode of the entry (`entryMode`).
 - Later decisions of the same kind are logged at Debug with
   `record=repeat`. Every 5 minutes, one line `API access decision summary` per kind
   that came again gives the count, the time of the first and the last

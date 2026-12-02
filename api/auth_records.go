@@ -58,8 +58,9 @@ const (
 )
 
 // headerForwardedBy names the node of the longhorn-manager that forwarded a
-// request to another longhorn-manager. The client can set it as well, so it
-// is only logged, never trusted.
+// request to another longhorn-manager in disabled mode, where no delegation
+// is sent. In the other modes the authentication removes it, so that a
+// record names a forwarding node only from a trusted delegation.
 const headerForwardedBy = "X-Longhorn-Forwarded-By"
 
 type peerAddressKey struct{}
@@ -87,6 +88,7 @@ func peerAddressOf(req *http.Request) string {
 // decisionKey is the kind of a decision. A request without an authenticated
 // caller is told apart by the host of its peer address.
 type decisionKey struct {
+	role    string
 	caller  string
 	peer    string
 	route   string
@@ -257,6 +259,7 @@ func (r *decisionRecorder) run(ctx context.Context) {
 // Only the headers named here are read: none of them carries a credential.
 func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields) {
 	key := decisionKey{
+		role:  d.role,
 		route: d.route,
 		// A check can hold an object name from the request.
 		check:   truncateForLog(d.check, decisionMaxCheck),
@@ -272,6 +275,12 @@ func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields
 	if key.reason != "" {
 		fields["reason"] = key.reason
 	}
+	if key.role != "" {
+		fields["role"] = key.role
+	}
+	if len(d.headers) > 0 {
+		fields["delegationHeaders"] = truncateForLog(strings.Join(d.headers, ","), decisionMaxGroups)
+	}
 	if d.caller != nil {
 		key.caller = d.caller.GetName()
 		fields["caller"] = key.caller
@@ -284,23 +293,32 @@ func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields
 		return key, fields
 	}
 
-	peer := peerAddressOf(req)
+	// The source is the client, which for a delegated request is the client
+	// of the manager that forwarded it.
+	peer, forwardedFor, forwardedBy, userAgent := peerAddressOf(req), forwardedForOf(req), req.Header.Get(headerForwardedBy), req.UserAgent()
+	if d.delegated != nil {
+		claim := d.delegated.claim
+		fields["forwarderPeer"] = peer
+		fields["forwardedByVerified"] = d.delegated.nodeVerified
+		fields["entryMode"] = truncateForLog(string(claim.Mode), decisionMaxForwardedBy)
+		peer, forwardedFor, forwardedBy, userAgent = claim.Peer, claim.ForwardedFor, claim.Node, claim.UserAgent
+	}
 	if d.caller == nil {
 		key.peer = hostOf(peer)
 	}
 	fields["method"] = req.Method
 	fields["path"] = truncateForLog(requestPathOf(req), decisionMaxPath)
 	if peer != "" {
-		fields["peer"] = peer
+		fields["peer"] = truncateForLog(peer, decisionMaxPath)
 	}
-	if value := forwardedForOf(req); value != "" {
-		fields["forwardedFor"] = truncateForLog(value, decisionMaxForwardedFor)
+	if forwardedFor != "" {
+		fields["forwardedFor"] = truncateForLog(forwardedFor, decisionMaxForwardedFor)
 	}
-	if value := req.Header.Get(headerForwardedBy); value != "" {
-		fields["forwardedBy"] = truncateForLog(value, decisionMaxForwardedBy)
+	if forwardedBy != "" {
+		fields["forwardedBy"] = truncateForLog(forwardedBy, decisionMaxForwardedBy)
 	}
-	if value := req.UserAgent(); value != "" {
-		fields["userAgent"] = truncateForLog(value, decisionMaxUserAgent)
+	if userAgent != "" {
+		fields["userAgent"] = truncateForLog(userAgent, decisionMaxUserAgent)
 	}
 	return key, fields
 }

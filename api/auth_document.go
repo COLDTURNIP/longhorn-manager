@@ -187,7 +187,31 @@ and describes the two ClusterRoles Longhorn installs to grant it.
 - ` + "`GET /`" + `, ` + "`GET /v1`" + `, and ` + "`GET /metrics`" + ` are open: they need no token in any
   mode. They are not in the table.
 - A request that longhorn-manager forwards to the manager of another node
-  carries the token of the caller and is checked again there.
+  is checked where it arrives (the entry), before the other node is looked
+  up. In ` + "`disabled`" + ` mode it is forwarded as it came. In the other modes the
+  entry forwards it with delegation: the request carries the token of
+  longhorn-manager for the audience ` + "`" + types.LonghornAPIAudience + "`" + ` (the projected volume
+  ` + "`" + types.LonghornAPITokenFile + "`" + `, read for every request) instead of the
+  token of the caller, and the header ` + "`" + headerDelegation + "`" + ` with the verdict of the
+  entry (` + "`" + authVerdictAllow + "`" + `, ` + "`" + authVerdictDeny + "`" + `, or ` + "`" + authVerdictError + "`" + ` with the refused check), its node and
+  mode, the caller and its groups, and the source of the request. In
+  ` + "`enforced`" + ` mode a refused request is not forwarded. Without the token file the
+  request fails with ` + "`500`" + ` naming the file; it is never forwarded with the token
+  of the caller.
+- The manager that serves a forwarded request (the handler) trusts the
+  delegation only from the ServiceAccount of longhorn-manager (` + "`--service-account`" + `).
+  It then asks for no permission itself and applies its own mode to the
+  verdict: ` + "`" + authVerdictAllow + "`" + ` is served; ` + "`" + authVerdictDeny + "`" + ` is served in ` + "`audit`" + ` mode and refused with ` + "`403`" + `
+  (` + "`401`" + ` for a failed authentication) in ` + "`enforced`" + ` mode; ` + "`" + authVerdictError + "`" + ` is served in ` + "`audit`" + `
+  mode and refused with ` + "`503`" + ` in ` + "`enforced`" + ` mode. When the token names the node of
+  its pod, that node must be the node in the delegation. A holder of that
+  ServiceAccount can already do more through the Kubernetes API than
+  ` + "`longhorn-edit`" + ` allows here. The network between the nodes must be trusted, as
+  the API port has no TLS. From any other caller, the delegation headers
+  (every header whose name starts with ` + "`" + delegationHeaderPrefix + "`" + `) are dropped, the
+  request is checked as any other, and the attempt is logged as check
+  ` + "`" + authCheckDelegation + "`" + ` with verdict ` + "`" + authVerdictUntrusted + "`" + ` and the names of the headers
+  (` + "`delegationHeaders`" + `).
 - Decisions are logged in ` + "`audit`" + ` and ` + "`enforced`" + ` mode, allows and refusals
   alike. The kind of a decision is the caller, the route, the check, the
   verdict, and the reason; for a request without an authenticated caller,
@@ -197,9 +221,19 @@ and describes the two ClusterRoles Longhorn installs to grant it.
   address (` + "`peer`" + `), the ` + "`X-Forwarded-For`" + ` header, the user agent, and the node of
   the longhorn-manager that forwarded the request (` + "`forwardedBy`" + `). It tells what
   the request asked for: the method, the path with the action, the route,
-  and the check. The client can set the user agent, ` + "`X-Forwarded-For`" + `,
-  and ` + "`forwardedBy`" + ` to any value. Each value from the request is cut to at
-  most ` + decisionMaxLengthText + ` bytes. No token or other credential is logged.
+  and the check. The client can set the user agent and ` + "`X-Forwarded-For`" + ` to
+  any value. ` + "`forwardedBy`" + ` comes only from a trusted delegation. Each value from
+  the request is cut to at most ` + decisionMaxLengthText + ` bytes. No token or other credential
+  is logged.
+- The field ` + "`role`" + ` is ` + "`" + authRoleEntry + "`" + ` on the manager the client reached, which decides
+  before it knows whether it forwards the request (the log line "Forwarding
+  request to" tells that it did), and ` + "`" + authRoleHandler + "`" + ` on the manager that serves a
+  delegated request. A forwarded request therefore has two records, one on
+  each manager. The record of the handler has the check ` + "`" + authCheckDelegation + "`" + `, the
+  verdict of the entry, and the caller and source the entry saw; it adds
+  the address of the forwarding manager (` + "`forwarderPeer`" + `), its node
+  (` + "`forwardedBy`" + `), whether the token proves that node (` + "`forwardedByVerified`" + `),
+  and the mode of the entry (` + "`entryMode`" + `).
 - Later decisions of the same kind are logged at Debug with
   ` + "`record=" + decisionRecordRepeat + "`" + `. Every ` + decisionRecordWindowText + `, one line ` + "`" + decisionSummaryMessage + "`" + ` per kind
   that came again gives the count, the time of the first and the last

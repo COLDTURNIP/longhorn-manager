@@ -87,6 +87,8 @@ type Auth struct {
 	authz     authorizer.UnconditionalAuthorizer
 	logger    logrus.FieldLogger
 	records   *decisionRecorder
+	// forwarding is set by DelegateForwarding.
+	forwarding *forwardingIdentity
 
 	// accessReviewTimeout bounds one permission check, retries included.
 	accessReviewTimeout time.Duration
@@ -118,26 +120,6 @@ func UserFromContext(ctx context.Context) (user.Info, bool) {
 
 const headerAuthorization = "Authorization"
 
-type authCredentialKey struct{}
-
-// callerCredentialOf returns the header of a request that holds the bearer
-// token, as the caller sent it.
-func callerCredentialOf(req *http.Request) []string {
-	return slices.Clone(req.Header.Values(headerAuthorization))
-}
-
-// forwardCallerCredential puts the credential the caller was authenticated
-// with back on a request that is about to be forwarded to another
-// longhorn-manager, which authenticates and authorizes the caller again. A
-// request that was not authenticated keeps the headers it came with.
-func forwardCallerCredential(req *http.Request) {
-	credential, ok := req.Context().Value(authCredentialKey{}).([]string)
-	if !ok || len(credential) == 0 {
-		return
-	}
-	req.Header[headerAuthorization] = slices.Clone(credential)
-}
-
 // dropCallerCredential removes the caller's credential from a request that is
 // about to be forwarded to a data-plane pod, which must never see it.
 func dropCallerCredential(req *http.Request) {
@@ -157,9 +139,36 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Taken before the authenticator removes the token it accepts.
-		credential := callerCredentialOf(req)
+		state := &authRequest{auth: a}
+		req = withAuthRequest(req, state)
+
+		// A delegation is read once and never passed on: the request is
+		// either trusted as delegated here, or checked as any other.
+		claimed := delegationHeadersOf(req)
+		encoded := req.Header.Get(headerDelegation)
+		dropDelegationHeaders(req)
+		// Only a manager in disabled mode sets it, and the records would show
+		// what a client sets.
+		req.Header.Del(headerForwardedBy)
+
 		caller, failure := a.authenticate(req)
+		if len(claimed) > 0 {
+			trusted, distrust := a.acceptDelegation(caller, encoded)
+			if trusted != nil {
+				state.mu.Lock()
+				state.delegated = trusted
+				state.mu.Unlock()
+				ctx := req.Context()
+				if original := trusted.claim.originalCaller(); original != nil {
+					ctx = context.WithValue(ctx, authUserKey{}, original)
+				}
+				next.ServeHTTP(rw, req.WithContext(ctx))
+				return
+			}
+			a.logDecision(authDecision{req: req, route: route, caller: caller, check: authCheckDelegation,
+				verdict: authVerdictUntrusted, reason: distrust, headers: claimed})
+		}
+
 		if failure != nil {
 			d := authDecision{req: req, route: route, check: authCheckAuthentication, verdict: failure.verdict, reason: failure.reason}
 			if !a.refuse(rw, d, failure.status, failure.message) {
@@ -167,9 +176,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			}
 			return
 		}
-		ctx := context.WithValue(req.Context(), authUserKey{}, caller)
-		ctx = context.WithValue(ctx, authCredentialKey{}, credential)
-		next.ServeHTTP(rw, req.WithContext(ctx))
+		next.ServeHTTP(rw, req.WithContext(context.WithValue(req.Context(), authUserKey{}, caller)))
 	})
 }
 
@@ -456,6 +463,9 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 	if a.mode == AuthModeDisabled {
 		return true
 	}
+	if trusted := authRequestOf(req).delegation(); trusted != nil {
+		return a.applyDelegation(rw, req, trusted)
+	}
 
 	if declaration == nil {
 		// requireDeclaration has logged the decision, and refused the request
@@ -528,11 +538,12 @@ func (a *Auth) inputRuleHolds(rw http.ResponseWriter, req *http.Request, declara
 }
 
 // inputCaller returns the caller whose request input is to be authorized. It
-// returns false when there is nothing to authorize: in disabled mode, and in
-// audit mode for a request without an identity, which authorize has refused
-// in enforced mode.
+// returns false when there is nothing to authorize: in disabled mode, for a
+// delegated request, whose verdict authorize has applied, and in audit mode
+// for a request without an identity, which authorize has refused in enforced
+// mode.
 func (a *Auth) inputCaller(req *http.Request) (user.Info, bool) {
-	if a.mode == AuthModeDisabled {
+	if a.mode == AuthModeDisabled || authRequestOf(req).delegation() != nil {
 		return nil, false
 	}
 	return UserFromContext(req.Context())
@@ -577,6 +588,12 @@ type authDecision struct {
 	check   string
 	verdict string
 	reason  string
+
+	// headers names the delegation headers of an untrusted attempt.
+	headers []string
+	// role and delegated are filled in by logDecision.
+	role      string
+	delegated *trustedDelegation
 }
 
 // refuse logs a verdict against the request and reports whether the request
@@ -608,8 +625,16 @@ func (a *Auth) fail(d authDecision, err error) error {
 	return err
 }
 
-// logDecision records the verdict: see decisionRecorder.
+// logDecision records the verdict: see decisionRecorder. A refusal is kept as
+// the verdict a forwarded request carries.
 func (a *Auth) logDecision(d authDecision) {
+	d.role = authRoleEntry
+	if state := authRequestOf(d.req); state != nil {
+		state.noteDecision(d)
+		if d.delegated = state.delegation(); d.delegated != nil {
+			d.role = authRoleHandler
+		}
+	}
 	a.records.record(a.mode, d)
 }
 
